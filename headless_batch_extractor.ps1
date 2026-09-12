@@ -150,6 +150,7 @@ param(
     [Parameter(HelpMessage = "Force re-analysis of previously analyzed files")] [switch]$ForceReanalyze,
     [Parameter(HelpMessage = "Skip C++ file generation from decompiled code")] [switch]$NoGenerateCpp,
     [Parameter(HelpMessage = "Enable assembly (.asm) file generation (disabled by default)")] [switch]$GenerateAsm,
+    [Parameter(HelpMessage = "Write CLAUDE.md so the output directory can host the DeepExtract AI Analysis Runtime (disabled by default)")] [switch]$EnableAI,
 
     # Symbol Download Options
     [Parameter(HelpMessage = "Skip automatic symbol (PDB) downloading before analysis (enabled by default)")]
@@ -223,6 +224,7 @@ function Show-Help {
     Write-Host "  -ForceReanalyze         Force re-analysis of all files"
     Write-Host "  -NoGenerateCpp          Skip C++ code generation"
     Write-Host "  -GenerateAsm            Enable assembly (.asm) file generation"
+    Write-Host "  -EnableAI               Write CLAUDE.md for DeepExtract AI Analysis Runtime"
     Write-Host ""
     Write-Host "SYMBOL DOWNLOAD OPTIONS:" -ForegroundColor Yellow
     Write-Host "  Symbols (PDBs) are automatically downloaded before analysis using symchk.exe."
@@ -2181,7 +2183,9 @@ if ($files.Count -gt 0) {
         
         $reportPath = Write-ExtractionReport @reportParams
         
-        Write-AgentFiles -StorageDir $StorageDir
+        if ($EnableAI.IsPresent) {
+            Write-AgentFiles -StorageDir $StorageDir
+        }
         
         # Display timing summary for all modules
         if ($results.ProcessInfo -and $results.ProcessInfo.Count -gt 0) {
