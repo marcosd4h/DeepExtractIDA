@@ -167,16 +167,30 @@ def test_from_ida_args_happy_path(tmp_path):
 
 def test_from_ida_args_rejects_shell_metachar_in_db_path(tmp_path):
     inp = _make_input(tmp_path)
-    bad = {"sqlite_db": str(tmp_path / "a~b.db")}
+    bad = {"sqlite_db": str(tmp_path / "a|b.db")}
     with pytest.raises(ValueError, match="Suspicious path component"):
         AnalysisConfig.from_ida_args(bad, str(inp))
 
 
 def test_from_ida_args_rejects_shell_metachar_in_input_path(tmp_path):
-    # '~' survives Path.resolve (pathlib does not expand it) -> caught by the
-    # suspicious-component check before the existence check.
     with pytest.raises(ValueError, match="Suspicious path component"):
-        AnalysisConfig.from_ida_args(_args(tmp_path), str(tmp_path / "a;b.dll"))
+        AnalysisConfig.from_ida_args(_args(tmp_path), str(tmp_path / "a<b.dll"))
+
+
+def test_from_ida_args_rejects_pre_resolve_traversal_and_ads(tmp_path):
+    inp = _make_input(tmp_path)
+    with pytest.raises(ValueError, match="Suspicious path component"):
+        AnalysisConfig.from_ida_args({"sqlite_db": str(tmp_path) + "\\..\\escape.db"}, str(inp))
+    with pytest.raises(ValueError, match="Suspicious path component"):
+        AnalysisConfig.from_ida_args(_args(tmp_path), str(inp) + ":hidden_stream")
+
+
+def test_from_ida_args_allows_valid_windows_ntfs_chars(tmp_path):
+    sub = tmp_path / "$PatchCache$"
+    sub.mkdir()
+    inp = _make_input(sub, "PROGRA~1_a&b;c.dll")
+    cfg = AnalysisConfig.from_ida_args({"sqlite_db": str(sub / "out~1.db")}, str(inp))
+    assert cfg.input_file_path == inp.resolve()
 
 
 def test_from_ida_args_missing_input_raises(tmp_path):

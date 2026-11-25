@@ -315,12 +315,24 @@ def _build_scale(cursor: sqlite3.Cursor,
     }
 
 
+def _get_functions_columns(cursor: sqlite3.Cursor) -> set:
+    """Return existing column names on the ``functions`` table (guards legacy v2 / test DBs)."""
+    cursor.execute("PRAGMA table_info(functions)")
+    return {row[1] for row in cursor.fetchall()}
+
+
 def _build_library_profile(cursor: sqlite3.Cursor) -> Dict[str, Any]:
-    """Build the ``library_profile`` section using library tag detection."""
-    cursor.execute("SELECT function_name, mangled_name FROM functions")
+    """Build the ``library_profile`` section (legacy tag breakdown + structural FUNC_LIB metrics)."""
+    cols = _get_functions_columns(cursor)
+    has_flags = "function_flags" in cols
+    if has_flags:
+        cursor.execute("SELECT function_name, mangled_name, function_flags FROM functions")
+    else:
+        cursor.execute("SELECT function_name, mangled_name FROM functions")
 
     tag_counter: Counter = Counter()
     app_count = 0
+    flirt_lib_count = 0
     total = 0
 
     for row in cursor.fetchall():
@@ -330,14 +342,23 @@ def _build_library_profile(cursor: sqlite3.Cursor) -> Dict[str, Any]:
             tag_counter[tag] += 1
         else:
             app_count += 1
+        if has_flags and row[2] is not None:
+            try:
+                if int(row[2]) & constants.IDA_FUNC_LIB:
+                    flirt_lib_count += 1
+            except (TypeError, ValueError):
+                pass
 
     library_count = total - app_count
     noise_ratio = round(library_count / total, 3) if total > 0 else 0.0
+    flirt_lib_ratio = round(flirt_lib_count / total, 3) if (has_flags and total > 0) else (0.0 if has_flags else None)
 
     return {
         "app_functions": app_count,
         "library_functions": library_count,
-        "noise_ratio": noise_ratio,
+        "noise_ratio": noise_ratio,  # Legacy namespace-tag ratio (preserved for backwards compatibility)
+        "flirt_lib_count": flirt_lib_count if has_flags else None,
+        "flirt_lib_ratio": flirt_lib_ratio,
         "breakdown": dict(tag_counter.most_common()),
     }
 
@@ -520,7 +541,8 @@ def _build_security_posture(cursor: sqlite3.Cursor,
         "dep": None,
         "cfg": None,
         "seh": None,
-        "canary_coverage_pct": None,
+        "canary_coverage_pct": None,     # Legacy xref-pattern metric (preserved for compatibility)
+        "gs_cookie_coverage_pct": None,  # Structural PE LoadConfig GS cookie metric (semantics_version >= 2)
     }
 
     # Security features from file_info
@@ -534,8 +556,7 @@ def _build_security_posture(cursor: sqlite3.Cursor,
                 result["cfg"] = sec.get("cfg_enabled")
                 result["seh"] = sec.get("seh_enabled")
 
-    # Canary coverage: percentage of non-trivial functions referencing
-    # __security_check_cookie or __GSHandlerCheck in outbound xrefs.
+    # Legacy canary coverage: percentage of functions referencing cookie helpers in outbound xrefs.
     cursor.execute(
         "SELECT COUNT(*) FROM functions WHERE assembly_code IS NOT NULL"
     )
@@ -555,6 +576,24 @@ def _build_security_posture(cursor: sqlite3.Cursor,
         result["canary_coverage_pct"] = round(
             (canary_funcs / total_with_asm) * 100, 1
         )
+
+        # Structural GS cookie coverage (guarded by PRAGMA table_info for legacy/minimal DBs)
+        cols = _get_functions_columns(cursor)
+        if "stack_frame" in cols:
+            cursor.execute(
+                "SELECT stack_frame FROM functions "
+                "WHERE assembly_code IS NOT NULL AND stack_frame IS NOT NULL"
+            )
+            v2_total = 0
+            v2_gs = 0
+            for (raw_sf,) in cursor.fetchall():
+                sf = _safe_parse_json(raw_sf)
+                if isinstance(sf, dict) and (sf.get("semantics_version") or 0) >= 2:
+                    v2_total += 1
+                    if sf.get("has_gs_cookie"):
+                        v2_gs += 1
+            if v2_total > 0:
+                result["gs_cookie_coverage_pct"] = round((v2_gs / v2_total) * 100, 1)
 
     return result
 

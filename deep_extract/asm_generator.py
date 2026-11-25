@@ -14,6 +14,7 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import constants
 from .logging_utils import debug_print
 from .cpp_generator import CppGenerator
 
@@ -64,17 +65,27 @@ class AsmGenerator:
         asm_files_generated = 0
         function_index: Dict[str, Any] = {}
 
+        def _merge_category_index(target: Dict[str, Any], incoming: Dict[str, Any]) -> None:
+            for fname, entry in incoming.items():
+                if fname in target:
+                    existing_files = target[fname].setdefault('asm_files', [])
+                    for af in entry.get('asm_files', []):
+                        if af not in existing_files:
+                            existing_files.append(af)
+                else:
+                    target[fname] = entry
+
         count, idx = self._generate_class_asm_files(class_methods)
         asm_files_generated += count
-        function_index.update(idx)
+        _merge_category_index(function_index, idx)
 
         count, idx = self._generate_standalone_asm_files(standalone)
         asm_files_generated += count
-        function_index.update(idx)
+        _merge_category_index(function_index, idx)
 
         count, idx = self._generate_library_asm_file(library)
         asm_files_generated += count
-        function_index.update(idx)
+        _merge_category_index(function_index, idx)
 
         return asm_files_generated, function_index
 
@@ -98,8 +109,16 @@ class AsmGenerator:
                 continue
 
             lib_tag = CppGenerator._detect_library_tag(name, mangled)
+            func_flags = int(func.get('function_flags') or 0)
+            is_flirt_lib = bool(func_flags & constants.IDA_FUNC_LIB)
             if lib_tag:
                 func['_library_tag'] = lib_tag
+                func['_is_flirt_lib'] = is_flirt_lib
+                library.append(func)
+                continue
+            if is_flirt_lib:
+                func['_library_tag'] = 'FLIRT_LIB'
+                func['_is_flirt_lib'] = True
                 library.append(func)
                 continue
 
@@ -392,7 +411,8 @@ class AsmGenerator:
         parts: List[str] = []
         for s in strings[:10]:
             val = s.get('value', s) if isinstance(s, dict) else str(s)
-            truncated = val[:60] + '...' if len(str(val)) > 60 else str(val)
+            safe_val = str(val).replace('\r', '\\r').replace('\n', '\\n').replace('\t', '\\t')
+            truncated = safe_val[:60] + '...' if len(safe_val) > 60 else safe_val
             parts.append(f'"{truncated}"')
         suffix = f" ... (+{len(strings) - 10} more)" if len(strings) > 10 else ""
         return ', '.join(parts) + suffix
@@ -417,6 +437,8 @@ class AsmGenerator:
     def _index_functions(self, functions: List[Dict], filename: str,
                          function_index: Dict[str, Any],
                          is_library: bool = False) -> None:
+        if not hasattr(self, '_func_id_to_address'):
+            self._func_id_to_address: Dict[int, str] = {}
         for func in functions:
             name = func.get('function_name')
             if not name:
@@ -424,6 +446,9 @@ class AsmGenerator:
             mangled = func.get('mangled_name')
             func_id = func.get('function_id')
             func_addr = func.get('function_address')
+            addr_str = f"0x{func_addr:X}" if func_addr is not None else None
+            if func_id is not None and addr_str is not None:
+                self._func_id_to_address[func_id] = addr_str
             has_asm = bool(func.get('assembly_code'))
 
             if name in function_index:
@@ -440,7 +465,7 @@ class AsmGenerator:
                 'asm_files': [filename],
                 'library': lib_tag if is_library else CppGenerator._detect_library_tag(name, mangled),
                 'function_id': func_id,
-                'address': f"0x{func_addr:X}" if func_addr is not None else None,
+                'address': addr_str,
                 'has_assembly': has_asm,
             }
 
@@ -448,6 +473,7 @@ class AsmGenerator:
         """Merge ASM index entries into an existing function_index.json on disk."""
         index_path = self.output_dir / "function_index.json"
         existing: Dict[str, Any] = {}
+        id_to_addr = getattr(self, '_func_id_to_address', {})
 
         safe_path = self._long_path(index_path)
         try:
@@ -465,10 +491,14 @@ class AsmGenerator:
                         existing[name]['asm_files'].append(af)
                 if 'has_assembly' not in existing[name]:
                     existing[name]['has_assembly'] = entry.get('has_assembly', False)
-                # Backfill the true start address for entries created by the
-                # C++ index path (which does not currently carry it).
-                if not existing[name].get('address') and entry.get('address'):
-                    existing[name]['address'] = entry['address']
+                # Backfill the true start address matching existing function_id when available
+                if not existing[name].get('address'):
+                    existing_fid = existing[name].get('function_id')
+                    matched_addr = id_to_addr.get(existing_fid) if existing_fid is not None else None
+                    if matched_addr:
+                        existing[name]['address'] = matched_addr
+                    elif existing_fid == entry.get('function_id') and entry.get('address'):
+                        existing[name]['address'] = entry['address']
             else:
                 existing[name] = entry
 

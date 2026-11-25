@@ -252,3 +252,17 @@ def test_write_info_field_plain_formatted():
     buf = io.StringIO()
     CppGenerator._write_info_field(buf, "Label", "value", is_code=False)
     assert buf.getvalue() == "- **Label:** value\n"
+
+
+def test_cpp_generator_init_creates_missing_output_dir(tmp_path):
+    target_dir = tmp_path / "nested" / "brand_new_cpp_dir"
+    assert not target_dir.exists()
+    gen = CppGenerator(target_dir, "test_mod")
+    assert target_dir.is_dir()
+    assert gen.output_dir == target_dir
+
+
+def test_md_code_span_escapes_embedded_backticks():
+    assert CppGenerator._md_code_span("plain") == "`plain`"
+    assert CppGenerator._md_code_span("Foo::`vftable'") == "``Foo::`vftable'``"
+    assert CppGenerator._md_code_span("`leading`") == "`` `leading` ``"

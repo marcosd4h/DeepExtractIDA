@@ -84,4 +84,5 @@ references/
 .protocol_runs/
 todo/
 work/
+tmp/
 test.txt

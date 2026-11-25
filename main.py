@@ -29,6 +29,19 @@ _modules_to_clear = [key for key in sys.modules if key == 'deep_extract' or key.
 for mod in _modules_to_clear:
     del sys.modules[mod]
 
+def _qexit_if_script_mode(code: int) -> None:
+    """Exit IDA cleanly with *code* when running as a headless ``-S`` script."""
+    try:
+        import idc as _idc
+        argv = _idc.ARGV if hasattr(_idc, "ARGV") else []
+        in_script = len(argv) > 1 and any(isinstance(a, str) and "--sqlite-db" in a for a in argv[1:])
+        if in_script:
+            import ida_pro as _ida_pro
+            _ida_pro.qexit(int(code))
+    except Exception:
+        pass
+
+
 # IDA Pro imports
 try:
     import ida_idaapi
@@ -77,6 +90,7 @@ except ImportError:
         print(f"ERROR: Failed to import deep_extract package: {e}")
         print(f"Script directory: {_script_dir}")
         print(f"Python path: {sys.path}")
+        _qexit_if_script_mode(1)
         sys.exit(1)
 
 
@@ -169,18 +183,21 @@ class DeepExtractModule(ida_idaapi.plugmod_t):
             args = parse_arguments()
             if not args:
                 debug_print("ERROR - Failed to parse command-line arguments")
-                return 1
+                return_code = 2
+                return 2
             
             # Validate arguments
             validated_args = validate_arguments(args)
             if not validated_args:
                 debug_print("ERROR - Argument validation failed")
-                return 1
+                return_code = 2
+                return 2
             
             # Get the input file path from IDA
             input_file = ida_nalt.get_input_file_path()
             if not input_file:
                 debug_print("ERROR - Could not determine input file path")
+                return_code = 1
                 return 1
             
             # Create configuration
@@ -188,7 +205,8 @@ class DeepExtractModule(ida_idaapi.plugmod_t):
                 config = AnalysisConfig.from_ida_args(validated_args, input_file)
             except Exception as e:
                 debug_print(f"ERROR - Failed to create configuration: {e}")
-                return 1
+                return_code = 2
+                return 2
             
             # Apply optional configuration overrides
             if config.thunk_depth:
@@ -452,26 +470,33 @@ def PLUGIN_ENTRY():
 def _run_as_script():
     """
     Execute the plugin logic when running as a standalone script via -S flag.
-    
-    This function is called at module load time when headless arguments
-    are detected. It waits for auto-analysis to complete, then creates
-    and runs the plugin module directly.
+
+    Wraps all early execution in try/except so any unexpected error calls
+    ``ida_pro.qexit(code)`` instead of leaving headless ``idat.exe`` alive.
     """
-    import ida_auto
-    
-    debug_print("=" * 80)
-    debug_print("DeepExtract - Running as standalone script")
-    debug_print("=" * 80)
-    
-    # Wait for IDA's auto-analysis to complete before running our analysis
-    # This is critical - we need the disassembly database to be fully populated
-    debug_print("Waiting for auto-analysis to complete...")
-    ida_auto.auto_wait()
-    debug_print("Auto-analysis complete.")
-    
-    # Create and run the plugin module directly
-    module = DeepExtractModule()
-    module.run(0)
+    try:
+        import ida_auto
+
+        if getattr(ida_pro, "IDA_SDK_VERSION", 900) < 900:
+            debug_print(f"ERROR - Unsupported IDA SDK version: {getattr(ida_pro, 'IDA_SDK_VERSION', 'unknown')}")
+            ida_pro.qexit(3)
+            return
+
+        debug_print("=" * 80)
+        debug_print("DeepExtract - Running as standalone script")
+        debug_print("=" * 80)
+
+        debug_print("Waiting for auto-analysis to complete...")
+        ida_auto.auto_wait()
+        debug_print("Auto-analysis complete.")
+
+        module = DeepExtractModule()
+        module.run(0)
+    except Exception as exc:
+        import traceback
+        debug_print(f"ERROR - Unhandled exception in headless script mode: {exc}")
+        debug_print(traceback.format_exc())
+        ida_pro.qexit(1)
 
 
 def _check_script_mode():

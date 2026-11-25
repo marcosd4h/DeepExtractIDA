@@ -1,0 +1,79 @@
+{
+  "description": "Committed IDA 9.2 and 9.5 Python SDK API contract oracle for deep_extract/ida_compat.py",
+  "sdk_92": {
+    "module_functions": {
+      "ida_funcs": ["get_func", "calc_thunk_func_target", "calc_func_size", "get_func_ranges", "reanalyze_function"],
+      "ida_segment": ["getseg", "get_segm_name", "get_segm_class"],
+      "ida_frame": ["get_func_frame", "get_frame_part", "frame_off_retaddr", "build_stkvar_xrefs", "calc_stkvar_struc_offset"],
+      "ida_hexrays": ["decompile", "init_hexrays_plugin"],
+      "ida_regfinder": ["find_reg_value_info", "find_reg_value"],
+      "ida_strlist": ["get_strlist_item", "get_strlist_qty", "build_strlist"],
+      "ida_tryblks": ["get_tryblks"],
+      "ida_xref": ["calc_switch_cases", "has_external_refs"],
+      "ida_typeinf": ["get_vftable_ea", "get_vftable_ordinal", "get_idati"],
+      "ida_gdl": ["is_ret_block", "is_noret_block"],
+      "ida_nalt": ["get_switch_info", "get_tinfo"],
+      "ida_idp": ["ph_get_id"],
+      "idautils": ["Functions", "FuncItems"]
+    },
+    "class_methods": {
+      "ida_hexrays.cexpr_t": ["is_vftable"],
+      "ida_typeinf.til_t": ["numbered_types"],
+      "ida_typeinf.tinfo_t": ["iter_struct", "get_func_frame"],
+      "ida_gdl.FlowChart": ["__init__", "__getitem__"],
+      "ida_regfinder.reg_value_info_t": ["get_num"]
+    },
+    "constants": {
+      "ida_hexrays": ["DECOMP_NO_WAIT", "DECOMP_NO_CACHE", "DECOMP_GXREFS_NOUPD", "MERR_CANCELED", "MERR_OK"],
+      "ida_gdl": ["FC_NOEXT", "FC_OUTLINES"],
+      "ida_funcs": ["FUNC_UNWIND", "FUNC_CATCH", "FUNC_FUZZY_SP", "FUNC_OUTLINE", "FUNC_LIB", "FUNC_THUNK"],
+      "ida_idp": ["PLFM_386"]
+    }
+  },
+  "sdk_95": {
+    "module_functions": {
+      "ida_funcs": [
+        "get_func_entry_info", "get_func_start", "get_func_qty", "get_func_ea_by_num",
+        "calc_thunk_function_target", "calc_func_size_ea", "get_func_ranges_ea", "reanalyze_function_ea"
+      ],
+      "ida_segment": ["get_segment_info", "get_segment_name", "get_segment_class"],
+      "ida_frame": [
+        "get_func_frame_ea", "get_frame_part_ea", "frame_off_retaddr_ea",
+        "build_stkvar_xrefs_ea", "calc_stkvar_struc_offset_ea"
+      ],
+      "ida_hexrays": ["decompile_function", "set_decompiler_timeout", "is_decompiler_usable"],
+      "ida_regfinder": ["find_op_value_info", "find_reg_value_info"],
+      "ida_strlist": ["get_strlist_item_ex", "get_strlist_qty", "build_strlist"],
+      "ida_tryblks": ["get_tryblks"],
+      "ida_xref": ["calc_switch_cases", "has_external_refs_ea"],
+      "ida_typeinf": ["get_vftable_ea", "get_vftable_ordinal", "get_idati"],
+      "ida_gdl": ["is_ret_block", "is_noret_block"],
+      "ida_nalt": ["get_switch_info", "get_tinfo"],
+      "ida_idp": ["ph_get_id"]
+    },
+    "class_methods": {
+      "ida_funcs.func_entry_info_t": [
+        "get_flags", "get_frsize", "get_frregs", "get_argsize", "get_fpd",
+        "is_lib", "is_thunk", "is_unwind", "is_catch", "has_fuzzy_sp",
+        "uses_frame", "does_return", "is_purged_ok", "analyzed_sp", "is_outlined", "is_oversized"
+      ],
+      "ida_funcs.function_item_iterator_t": ["set", "current", "next_head"],
+      "ida_segment.segment_info_t": ["get_perm", "get_type", "get_name", "get_sclass", "is_64bit", "is_32bit"],
+      "ida_gdl.qflow_chart_ea_t": ["size", "calc_block_type", "is_ret_block", "is_noret_block", "nsucc", "succ", "npred", "pred"],
+      "ida_hexrays.cexpr_t": ["is_vftable", "memref_byteoff"],
+      "ida_typeinf.til_t": ["numbered_types"],
+      "ida_typeinf.tinfo_t": ["iter_struct", "get_function_frame"],
+      "ida_regfinder.reg_value_info_t": ["get_num"]
+    },
+    "constants": {
+      "ida_segment": ["GSI_NAME", "GSI_SCLASS"],
+      "ida_hexrays": ["MERR_TIMEOUT", "MERR_CANCELED", "MERR_OK", "DECOMP_NO_WAIT", "DECOMP_NO_CACHE", "DECOMP_GXREFS_NOUPD"],
+      "ida_gdl": ["FC_NOEXT", "FC_OUTLINES"],
+      "ida_idp": ["PLFM_386"]
+    },
+    "call_flag_contracts": {
+      "ida_segment.get_segment_info": ["GSI_NAME", "GSI_SCLASS"],
+      "ida_funcs.function_item_iterator_t": "next_head"
+    }
+  }
+}

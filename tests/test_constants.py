@@ -234,9 +234,16 @@ def test_is_dangerous_api_prefix_only_is_false():
                                    "Decompiler returned None",
                                    "Decompilation produced empty output",
                                    "Decompilation timed out",
+                                   "Decompilation skipped (blacklisted)",
                                    "Decompilation failed: hexrays blew up"])
 def test_is_decompilation_failure_true(code):
     assert constants.is_decompilation_failure(code) is True
+
+
+def test_decompilation_blacklist_cleared_and_limits_defined():
+    assert constants.DECOMPILATION_BLACKLIST == {}
+    assert constants.MAX_ANALYSIS_ERRORS == 100
+    assert constants.IDA_FUNC_LIB == 0x00000004
 
 
 def test_is_decompilation_failure_real_code():

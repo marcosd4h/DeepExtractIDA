@@ -9,6 +9,7 @@ import os
 from typing import Dict, Tuple, Any, Optional, List
 import ida_bytes
 import ida_funcs
+import ida_nalt
 import ida_name
 import ida_segment
 import ida_idaapi
@@ -19,6 +20,7 @@ import ida_typeinf
 import idautils
 
 from . import constants
+from . import ida_compat
 from .logging_utils import debug_print, _cached_getseg, _cached_is_loaded
 
 
@@ -75,8 +77,38 @@ def set_min_validation_conf(conf: float) -> None:
         raise ValueError(f"Failed to set validation confidence: {e}")
 
 
-def validate_function_call(source_ea: int, target_ea: int, xref_type: str, 
-                          resolved_name: str = "", confidence_info: Optional[Dict[str, Any]] = None) -> Tuple[bool, float, Dict[str, Any]]:
+def validate_structural_target(
+    target_ea: int,
+    import_addresses: Optional[set] = None,
+) -> Tuple[bool, str]:
+    """Pure structural target validation for SDK/Hex-Rays/regfinder-proven edges."""
+    if target_ea is None or target_ea == ida_idaapi.BADADDR or target_ea == 0:
+        return False, "invalid_address"
+    if not ida_bytes.is_mapped(target_ea):
+        return False, "unmapped_address"
+    if import_addresses and target_ea in import_addresses:
+        return True, "structural_import_target"
+    seg = _cached_getseg(target_ea)
+    if not seg:
+        return False, "not_in_segment"
+    if seg.type == ida_segment.SEG_XTRN:
+        return True, "structural_extern_segment"
+    if (seg.perm & ida_segment.SEGPERM_EXEC) and (
+        ida_compat.get_func_start(target_ea) != ida_idaapi.BADADDR
+        or ida_bytes.is_code(ida_bytes.get_full_flags(target_ea))
+    ):
+        return True, "structural_exec_code"
+    return False, "non_executable_target"
+
+
+def validate_function_call(
+    source_ea: int,
+    target_ea: int,
+    xref_type: str,
+    resolved_name: str = "",
+    confidence_info: Optional[Dict[str, Any]] = None,
+    import_addresses: Optional[set] = None,
+) -> Tuple[bool, float, Dict[str, Any]]:
     """
     Validates whether a detected function call is legitimate and not a false positive.
     
@@ -106,7 +138,7 @@ def validate_function_call(source_ea: int, target_ea: int, xref_type: str,
             validation_info['warnings'].append('suspicious_instruction_context')
             
         # 2. Target address validation
-        target_valid, target_confidence = validate_target_address(target_ea)
+        target_valid, target_confidence = validate_target_address(target_ea, import_addresses=import_addresses)
         if target_valid:
             confidence_score += constants.VALIDATION_SCORES['target_address_valid']
             validation_info['validation_checks'].append('target_address_valid')
@@ -125,7 +157,9 @@ def validate_function_call(source_ea: int, target_ea: int, xref_type: str,
             validation_info['warnings'].append('suspicious_call_flow')
             
         # 4. Function signature validation
-        signature_valid, sig_confidence = validate_function_signature(target_ea, resolved_name)
+        signature_valid, sig_confidence = validate_function_signature(
+            target_ea, resolved_name, import_addresses=import_addresses
+        )
         if signature_valid:
             confidence_score += constants.VALIDATION_SCORES['function_signature_valid']
             validation_info['validation_checks'].append('function_signature_valid')
@@ -153,7 +187,9 @@ def validate_function_call(source_ea: int, target_ea: int, xref_type: str,
                 validation_info['confidence_factors'].append('medium_confidence_analysis')
                 
         # 7. Apply penalties for common false positive patterns
-        fp_penalty = check_false_positive_patterns(source_ea, target_ea, resolved_name)
+        fp_penalty = check_false_positive_patterns(
+            source_ea, target_ea, resolved_name, import_addresses=import_addresses
+        )
         confidence_score -= fp_penalty
         if fp_penalty > 0:
             validation_info['warnings'].append(f'false_positive_penalty: {fp_penalty}')
@@ -199,7 +235,7 @@ def validate_instruction_context(source_ea: int, target_ea: int, xref_type: str)
                 
         # Check for suspicious instruction patterns
         # Example: calls in the middle of other instructions (overlapping code)
-        if not ida_bytes.is_head(source_ea):
+        if not ida_bytes.is_head(ida_bytes.get_full_flags(source_ea)):
             return False, 'overlapping_instruction'
             
         # Check if the instruction is in a valid code segment
@@ -217,17 +253,21 @@ def validate_instruction_context(source_ea: int, target_ea: int, xref_type: str)
         return False, 'validation_error'
 
 
-def validate_target_address(target_ea):
+def validate_target_address(target_ea, import_addresses: Optional[set] = None):
     """
     Validates that the target address is a legitimate function entry point.
     
     :param target_ea: Target address to validate
+    :param import_addresses: Optional set of known import addresses
     :return: Tuple of (is_valid, confidence)
     """
     try:
         # Check if address is valid
         if target_ea == ida_idaapi.BADADDR or target_ea == 0:
             return False, 'invalid_address'
+
+        if import_addresses and target_ea in import_addresses:
+            return True, 'import_location'
             
         # Check if target is in a valid segment
         seg = _cached_getseg(target_ea)
@@ -243,7 +283,7 @@ def validate_target_address(target_ea):
                 return False, 'not_executable_or_readable'
                 
         # Check if there's a function at this address
-        func = ida_funcs.get_func(target_ea)
+        func = ida_compat.get_func_info(target_ea)
         if func and func.start_ea == target_ea:
             return True, 'function_start'
         elif func and target_ea > func.start_ea:
@@ -251,13 +291,12 @@ def validate_target_address(target_ea):
             return True, 'function_interior'
             
         # Check if it's the start of code
-        flags = ida_bytes.get_flags(target_ea)
+        flags = ida_bytes.get_full_flags(target_ea)
         if ida_bytes.is_code(flags):
             return True, 'code_location'
             
-        # Check if it's a known import
-        name = ida_name.get_name(target_ea)
-        if name and (name.startswith('__imp_') or 'import' in name.lower()):
+        # Structural import check (SEG_XTRN external/import segment)
+        if seg.type == ida_segment.SEG_XTRN:
             return True, 'import_location'
             
         # If we get here, it might be a false positive
@@ -301,9 +340,9 @@ def validate_call_flow(source_ea: int, target_ea: int, xref_type: str) -> Tuple[
                 return False, 'suspiciously_far_target'
                 
         # 3. Check for recursive call patterns
-        source_func = ida_funcs.get_func(source_ea)
-        target_func = ida_funcs.get_func(target_ea)
-        if source_func and target_func and source_func.start_ea == target_func.start_ea:
+        source_func_ea = ida_compat.get_func_start(source_ea)
+        target_func_ea = ida_compat.get_func_start(target_ea)
+        if source_func_ea != ida_idaapi.BADADDR and source_func_ea == target_func_ea:
             return True, 'recursive_call'  # Recursive calls are valid
             
         # 4. Check for calls to known problematic areas
@@ -318,56 +357,42 @@ def validate_call_flow(source_ea: int, target_ea: int, xref_type: str) -> Tuple[
         return False, 'validation_error'
 
 
-def validate_function_signature(target_ea, resolved_name):
+def validate_function_signature(
+    target_ea,
+    resolved_name,
+    import_addresses: Optional[set] = None,
+):
     """
-    Validates the function signature and naming consistency.
-    
-    :param target_ea: Target function address
-    :param resolved_name: Resolved function name
-    :return: Tuple of (is_valid, confidence)
+    Validates target function metadata structurally using IDA kernel flags,
+    import addresses/segment type, and type information (zero name-substring heuristics).
     """
     try:
-        # Check for obvious dummy/placeholder names
-        dummy_patterns = [
-            'sub_', 'loc_', 'off_', 'byte_', 'word_', 'dword_', 'qword_',
-            'unk_', 'unknown_', 'nullsub', 'j_nullsub'
-        ]
-        
-        if any(resolved_name.startswith(pattern) for pattern in dummy_patterns):
-            # These are IDA-generated names, still valid but lower confidence
-            return True, 'generated_name'
-            
-        # Check for Windows API naming patterns
-        api_patterns = [
-            'CreateFile', 'ReadFile', 'WriteFile', 'CloseHandle',
-            'VirtualAlloc', 'VirtualFree', 'LoadLibrary', 'GetProcAddress',
-            'Nt', 'Zw', 'Rtl'
-        ]
-        
-        if any(pattern in resolved_name for pattern in api_patterns):
-            return True, 'windows_api'
-            
-        # Check for C++ mangled names
-        if (resolved_name.startswith('?') or 
-            resolved_name.startswith('_Z') or
-            '@@' in resolved_name):
-            return True, 'mangled_name'
-            
-        # Check for import names
-        if resolved_name.startswith('__imp_') or 'import' in resolved_name.lower():
+        if import_addresses and target_ea in import_addresses:
             return True, 'import_name'
-            
-        # Check function type information if available
-        func = ida_funcs.get_func(target_ea)
+
+        seg = _cached_getseg(target_ea)
+        if seg and seg.type == ida_segment.SEG_XTRN:
+            return True, 'import_name'
+
+        flags = ida_bytes.get_full_flags(target_ea)
+        if ida_bytes.has_dummy_name(flags):
+            return True, 'generated_name'
+
+        # Check function type information (prefer authoritative get_tinfo over guess_tinfo)
+        func = ida_compat.get_func_info(target_ea)
         if func:
-            # Try to get type information
             tif = ida_typeinf.tinfo_t()
-            if ida_typeinf.guess_tinfo(tif, target_ea):
+            if ida_nalt.get_tinfo(tif, target_ea) or ida_typeinf.guess_tinfo(tif, target_ea):
                 if tif.is_func():
                     return True, 'has_type_info'
-                    
+            if func.is_lib:
+                return True, 'library_function'
+
+        if ida_bytes.has_user_name(flags):
+            return True, 'symbol_name'
+
         return True, 'basic_name_validation'
-        
+
     except Exception as e:
         import traceback
         debug_print(f"ERROR - Error validating function signature: {e}")
@@ -377,86 +402,78 @@ def validate_function_signature(target_ea, resolved_name):
 
 def validate_context_consistency(source_ea: int, target_ea: int, resolved_name: str) -> Tuple[bool, str]:
     """
-    Validates consistency of the call within its context.
-    
-    :param source_ea: Source instruction address
-    :param target_ea: Target address
-    :param resolved_name: Resolved function name
-    :return: Tuple of (is_valid, confidence)
+    Validates consistency of the call within its function context.
     """
     try:
-        # Check for context clues around the call site
-        
-        # 1. Check if call is in a reasonable function context
-        source_func = ida_funcs.get_func(source_ea)
+        source_func = ida_compat.get_func_info(source_ea)
         if not source_func:
             return False, 'source_not_in_function'
-            
-        # 2. Check for string references that might validate the call
-        # Look for strings near the call that might be related to the target function
-        search_range = constants.CONTEXT_SEARCH_RANGE  # Instructions to search around the call
+
+        # Check for string references near the call site
+        search_range = constants.CONTEXT_SEARCH_RANGE
         start_ea = max(source_func.start_ea, source_ea - search_range * 4)
         end_ea = min(source_func.end_ea, source_ea + search_range * 4)
-        
-        # Heuristic check; deeper analysis could inspect richer data-flow context
-        for ea in range(start_ea, end_ea, 4):
-            if ida_bytes.is_head(ea):
+
+        ea = start_ea
+        while ea < end_ea:
+            if ida_bytes.is_head(ida_bytes.get_full_flags(ea)):
                 for xref in idautils.XrefsFrom(ea):
-                    if ida_bytes.is_strlit(ida_bytes.get_flags(xref.to)):
-                        # Found a string reference nearby - this adds context confidence
+                    if ida_bytes.is_strlit(ida_bytes.get_full_flags(xref.to)):
                         return True, 'nearby_string_context'
-                        
-        # 3. Check for API call patterns
-        if resolved_name:
-            # If this looks like a Windows API call, check for typical patterns
-            if any(api in resolved_name for api in ['CreateFile', 'RegOpenKey', 'GetModuleHandle']):
-                # Look for typical setup patterns before API calls
-                return True, 'api_call_pattern'
-                
+            next_ea = ida_bytes.next_head(ea, end_ea)
+            if next_ea == ida_idaapi.BADADDR or next_ea <= ea:
+                break
+            ea = next_ea
+
         return True, 'basic_context_validation'
-        
+
     except Exception as e:
         debug_print(f"ERROR - Error validating context consistency "
                    f"(source=0x{source_ea:X}, target=0x{target_ea:X}): {e}")
         return False, 'validation_error'
 
 
-def check_false_positive_patterns(source_ea, target_ea, resolved_name):
+def check_false_positive_patterns(
+    source_ea,
+    target_ea,
+    resolved_name,
+    import_addresses: Optional[set] = None,
+):
     """
-    Checks for common false positive patterns and returns a penalty score.
-    
-    :param source_ea: Source instruction address
-    :param target_ea: Target address  
-    :param resolved_name: Resolved function name
-    :return: Penalty score (0-50)
+    Checks for structural false positive indicators and returns a penalty score (0-50).
+    Exempts verified import slots (``import_addresses`` or ``SEG_XTRN``), which are
+    legitimately data-typed pointers rather than code bytes.
     """
     try:
+        if import_addresses and target_ea in import_addresses:
+            return 0
+        seg = _cached_getseg(target_ea)
+        if seg and seg.type == ida_segment.SEG_XTRN:
+            return 0
+
         penalty = 0
-        
-        # 1. Check for calls to obvious data locations
-        if resolved_name and any(pattern in resolved_name for pattern in ['byte_', 'word_', 'dword_', 'unk_data']):
+        flags = ida_bytes.get_full_flags(target_ea)
+
+        # 1. Structural check for calls targeting data items
+        if ida_bytes.is_data(flags):
             penalty += constants.VALIDATION_PENALTIES['obvious_data_location']
-            
-        # 2. Check for suspicious target addresses
-        if target_ea % 4 != 0:  # Unaligned addresses are suspicious for function calls
+
+        # 2. Check for suspicious unaligned target addresses
+        if target_ea % 4 != 0:
             penalty += constants.VALIDATION_PENALTIES['unaligned_address']
-            
-        # 3. Check for calls to very small "functions"
-        target_func = ida_funcs.get_func(target_ea)
+
+        # 3. Check for calls to very small functions
+        target_func = ida_compat.get_func_info(target_ea)
         if target_func:
             func_size = target_func.end_ea - target_func.start_ea
-            if func_size < 5:  # Very small functions might be data
+            if func_size < 5:
                 penalty += constants.VALIDATION_PENALTIES['very_small_function']
-                
+
         # 4. Check for calls to areas with no code
-        if not ida_bytes.is_code(ida_bytes.get_flags(target_ea)):
+        if not ida_bytes.is_code(flags):
             penalty += constants.VALIDATION_PENALTIES['no_code_at_target']
-            
-        # 5. Check for repetitive patterns that might indicate data
-        # This is a heuristic - if we see the same "call" target many times
-        # it might actually be data being interpreted as code
-        
-        return min(50, penalty)  # Cap penalty at 50
+
+        return min(50, penalty)
         
     except Exception as e:
         import traceback

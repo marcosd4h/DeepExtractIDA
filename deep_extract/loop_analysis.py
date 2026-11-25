@@ -21,6 +21,7 @@ except ImportError:
 
 from .logging_utils import debug_print
 from . import constants
+from . import ida_compat
 
 
 def extract_loop_analysis(function_ea: int, 
@@ -71,11 +72,17 @@ def extract_loop_analysis(function_ea: int,
         if previous_recursion_limit <= max_depth:
             sys.setrecursionlimit(max_depth + 100)
 
-        func = ida_funcs.get_func(function_ea)
+        func = ida_compat.get_func_info(function_ea)
         if not func:
             return {"error": "Function not found.", "loops": [], "loop_count": 0}
 
-        f = ida_gdl.FlowChart(func)
+        fc_flags = getattr(ida_gdl, "FC_NOEXT", 0) | getattr(ida_gdl, "FC_OUTLINES", 0)
+        f = ida_compat.make_flowchart(func.start_ea, flags=fc_flags)
+        if f is None:
+            return {"error": "ida_gdl module not available", "loops": [], "loop_count": 0}
+        func_ranges = ida_compat.get_func_ranges(func.start_ea)
+        total_chunk_size = ida_compat.calc_func_size(func.start_ea)
+        chunk_count = len(func_ranges) if func_ranges else 1
         
         # Logging for large functions
         if quantity_limit and f.size > chunk_quantity:
@@ -327,9 +334,13 @@ def extract_loop_analysis(function_ea: int,
                 complexity = "low"
             
             # Is Infinite?
-            # Heuristic: If there are NO exit edges, it's likely an infinite loop 
-            # (or a function that never returns, e.g. calls exit())
-            is_infinite = (exit_edges == 0)
+            # A loop with zero CFG exit edges is only infinite if none of its
+            # blocks terminate the function via return or a noreturn call.
+            has_terminating_block = any(
+                f.is_ret_block(nid) or f.is_noret_block(nid)
+                for nid in loop_nodes
+            )
+            is_infinite = (exit_edges == 0) and not has_terminating_block
 
             # Cyclomatic Complexity of the loop body
             # E - N + 2P. Here P=1 (connected component).
@@ -358,7 +369,12 @@ def extract_loop_analysis(function_ea: int,
                 "nesting_level": nesting_levels[loop_idx] if loop_idx < len(nesting_levels) else 0,
             })
 
-        return {"loops": processed_loops, "loop_count": len(processed_loops)}
+        return {
+            "loops": processed_loops,
+            "loop_count": len(processed_loops),
+            "total_chunk_size": total_chunk_size,
+            "chunk_count": chunk_count,
+        }
     except Exception as e:
         debug_print(f"ERROR - [Loop Analysis] for 0x{function_ea:X}: {str(e)}")
         return {"error": str(e), "loops": [], "loop_count": 0}

@@ -7,39 +7,51 @@ import sqlite3
 import sys
 import time
 import traceback
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Dict, List, Optional, Any, Tuple
 
 # Third-party imports (IDA Pro)
 import ida_auto
+import ida_bytes
 import ida_funcs
 import ida_hexrays
+import ida_idaapi
 import ida_kernwin
 import ida_lines
 import ida_loader
 import ida_name
 import ida_nalt
 import ida_pro
+import ida_problems
 import idautils
 import idc
 
 # Local imports - handle both package and standalone execution
 # When run via IDA's -S flag, this script runs as __main__ without package context
 try:
+    from . import cli_args
     from . import constants
     from . import cpp_generator
     from . import asm_generator as _asm_generator_mod
     from . import extractor_core
+    from . import ida_compat
     from . import json_safety
     from . import module_profile as _module_profile
+    from . import pe_metadata as _pe_metadata_mod
+    from . import rtti_inventory as _rtti_inventory
     from . import schema
+    from . import stack_analysis as _stack_analysis_mod
+    from . import string_analysis as _string_analysis_mod
+    from . import tracking_state
+    from . import xref_analysis as _xref_analysis_mod
     from .imports_globals_helpers import flatten_imports_rows, merge_global_access
-    from .config import AnalysisConfig
+    from .config import AnalysisConfig, normalize_comparison_flags
     from .logging_utils import debug_print, get_log_level
 except ImportError:
     # Running as standalone script - add parent directory to path so Python
-    # recognizes 'extraction_tool' as a proper package with relative imports working
+    # recognizes 'deep_extract' as a proper package with relative imports working
     _script_dir = pathlib.Path(__file__).resolve().parent
     _parent_dir = _script_dir.parent
     if str(_parent_dir) not in sys.path:
@@ -50,16 +62,24 @@ except ImportError:
     if _deps_dir.exists() and str(_deps_dir) not in sys.path:
         sys.path.insert(0, str(_deps_dir))
     
-    from extraction_tool import constants
-    from extraction_tool import cpp_generator
-    from extraction_tool import asm_generator as _asm_generator_mod
-    from extraction_tool import extractor_core
-    from extraction_tool import json_safety
-    from extraction_tool import module_profile as _module_profile
-    from extraction_tool import schema
-    from extraction_tool.imports_globals_helpers import flatten_imports_rows, merge_global_access
-    from extraction_tool.config import AnalysisConfig
-    from extraction_tool.logging_utils import debug_print, get_log_level
+    from deep_extract import cli_args
+    from deep_extract import constants
+    from deep_extract import cpp_generator
+    from deep_extract import asm_generator as _asm_generator_mod
+    from deep_extract import extractor_core
+    from deep_extract import ida_compat
+    from deep_extract import json_safety
+    from deep_extract import module_profile as _module_profile
+    from deep_extract import pe_metadata as _pe_metadata_mod
+    from deep_extract import rtti_inventory as _rtti_inventory
+    from deep_extract import schema
+    from deep_extract import stack_analysis as _stack_analysis_mod
+    from deep_extract import string_analysis as _string_analysis_mod
+    from deep_extract import tracking_state
+    from deep_extract import xref_analysis as _xref_analysis_mod
+    from deep_extract.imports_globals_helpers import flatten_imports_rows, merge_global_access
+    from deep_extract.config import AnalysisConfig, normalize_comparison_flags
+    from deep_extract.logging_utils import debug_print, get_log_level
 
 # Default SQLite PRAGMA settings for database connections
 # Canonical definitions live in db_connection.py; these are thin aliases.
@@ -451,56 +471,107 @@ def init_sqlite_db(db_path: str, force_reanalyze: bool = False, pragmas: Optiona
         if conn:
             conn.close()
 
-def combine_imports(regular_imports: list, delay_load_imports: list) -> list:
-    """Combines regular and delay-load imports, merging by module using in-place operations."""
+def _norm_import_func_key(name: str) -> str:
+    """Normalize import function names across x86 stdcall/cdecl/IDA decorations for dedup."""
+    s = constants._strip_import_prefix(name or "").strip()
+    if "(" in s and s.endswith(")"):
+        s = s.split("(", 1)[0].strip()
+    if "@" in s and s.startswith("_"):
+        s = s[1:].split("@", 1)[0]
+    return s.lower()
+
+
+def combine_imports(
+    regular_imports: list,
+    delay_load_imports: list,
+    delay_import_addresses: Optional[Set[int]] = None,
+) -> list:
+    """Combine regular (IDA) and delay-load (pefile) imports without duplicating `.didat` entries.
+
+    IDA 9.5's ``enum_import_names`` already enumerates delay-load IAT slots with
+    ``is_delay_loaded = False``. This merges delay-load metadata by flipping matching
+    IDA entries in-place to ``is_delay_loaded = True`` (by exact IAT EA first when
+    ``delay_import_addresses`` is supplied, then by normalized module+function name
+    across all API-set buckets), appending only genuinely missing delay-load entries.
+    """
     if not regular_imports:
         regular_imports = []
     if not delay_load_imports:
         delay_load_imports = []
 
+    delay_eas = delay_import_addresses or set()
+    for mod in regular_imports:
+        for func in mod.get("functions", []):
+            ea_val = None
+            addr_raw = func.get("address")
+            if isinstance(addr_raw, str) and addr_raw:
+                try:
+                    ea_val = int(addr_raw, 16)
+                except ValueError:
+                    ea_val = None
+            elif isinstance(addr_raw, int):
+                ea_val = addr_raw
+            func["is_delay_loaded"] = bool(ea_val is not None and ea_val in delay_eas)
+
     if not delay_load_imports:
-        for mod in regular_imports:
-            for func in mod['functions']:
-                func['is_delay_loaded'] = False
         return regular_imports
-    
+
     if not regular_imports:
         for mod in delay_load_imports:
-            for func in mod['functions']:
-                func['is_delay_loaded'] = True
+            for func in mod.get("functions", []):
+                func["is_delay_loaded"] = True
         return delay_load_imports
 
+    # Index ALL existing IDA import functions by normalized name and module (handling
+    # multiple API-set buckets resolving to the same host DLL, e.g. sechost.dll)
+    # and by exact EA when available.
+    by_mod_and_func: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    by_func_only: Dict[str, List[Dict[str, Any]]] = {}
+    by_raw_mod: Dict[str, Dict[str, Any]] = {}
+    by_res_mod: Dict[str, Dict[str, Any]] = {}
     for mod in regular_imports:
-        for func in mod['functions']:
-            func['is_delay_loaded'] = False
-            
-    for mod in delay_load_imports:
-        for func in mod['functions']:
-            func['is_delay_loaded'] = True
-    
-    if len(regular_imports) >= len(delay_load_imports):
-        base_list = regular_imports
-        merge_list = delay_load_imports
-    else:
-        base_list = delay_load_imports
-        merge_list = regular_imports
-    
-    module_index = {mod['module_name'].lower(): mod for mod in base_list}
-    
-    for dll in merge_list:
-        module_name_lower = dll['module_name'].lower()
-        if module_name_lower in module_index:
-            existing_mod = module_index[module_name_lower]
-            # Use mangled_name for deduplication (fall back to function_name for compatibility)
-            existing_func_names = {f.get('mangled_name') or f.get('function_name') or f.get('name', '') for f in existing_mod['functions']}
-            existing_mod['functions'].extend(
-                func for func in dll['functions'] if (func.get('mangled_name') or func.get('function_name') or func.get('name', '')) not in existing_func_names
-            )
-        else:
-            base_list.append(dll)
-            module_index[module_name_lower] = dll
+        res_key = (mod.get("module_name") or "").lower()
+        raw_key = (mod.get("raw_module_name") or res_key).lower()
+        by_raw_mod.setdefault(raw_key, mod)
+        by_res_mod.setdefault(res_key, mod)
+        for fn in mod.get("functions", []):
+            fk = _norm_import_func_key(fn.get("mangled_name") or fn.get("function_name") or fn.get("name") or "")
+            if fk:
+                by_mod_and_func.setdefault((res_key, fk), []).append(fn)
+                by_mod_and_func.setdefault((raw_key, fk), []).append(fn)
+                by_func_only.setdefault(fk, []).append(fn)
 
-    return base_list
+    for dll in delay_load_imports:
+        res_key = (dll.get("module_name") or "").lower()
+        raw_key = (dll.get("raw_module_name") or res_key).lower()
+        unmatched_funcs = []
+        for func in dll.get("functions", []):
+            func["is_delay_loaded"] = True
+            fk = _norm_import_func_key(func.get("mangled_name") or func.get("function_name") or func.get("name") or "")
+            matches = by_mod_and_func.get((raw_key, fk)) or by_mod_and_func.get((res_key, fk))
+            if not matches and fk:
+                # If already matched via exact delay_import_addresses in another API-set bucket, don't duplicate
+                ea_matched = [f for f in by_func_only.get(fk, []) if f.get("is_delay_loaded")]
+                if ea_matched:
+                    matches = ea_matched
+            if matches:
+                for existing_fn in matches:
+                    existing_fn["is_delay_loaded"] = True
+            else:
+                unmatched_funcs.append(func)
+
+        if unmatched_funcs:
+            target_mod = by_raw_mod.get(raw_key) or by_res_mod.get(res_key)
+            if target_mod is not None:
+                target_mod["functions"].extend(unmatched_funcs)
+            else:
+                new_mod = dict(dll)
+                new_mod["functions"] = unmatched_funcs
+                regular_imports.append(new_mod)
+                by_raw_mod[raw_key] = new_mod
+                by_res_mod[res_key] = new_mod
+
+    return regular_imports
 
 @contextmanager
 def get_db_connection(db_path, max_retries=720, retry_delay=5, pragmas: Optional[Dict[str, Any]] = None):
@@ -601,9 +672,12 @@ def init_common_db(common_db_path: str, pragmas: Optional[Dict[str, Any]] = None
                     status TEXT NOT NULL DEFAULT 'PENDING',
                     analysis_flags TEXT,
                     analysis_start_timestamp TIMESTAMP,
-                    analysis_completion_timestamp TIMESTAMP
+                    analysis_completion_timestamp TIMESTAMP,
+                    run_id TEXT,
+                    failed_attempts INTEGER DEFAULT 0
                 )
             ''')
+            tracking_state.ensure_tracking_columns(conn)
             conn.execute('CREATE INDEX IF NOT EXISTS idx_files_name ON analyzed_files(file_name)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_files_hash ON analyzed_files(md5_hash, sha256_hash)')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_an_files_status_lower_name ON analyzed_files(status, LOWER(file_name))')
@@ -648,16 +722,17 @@ def init_common_db(common_db_path: str, pragmas: Optional[Dict[str, Any]] = None
 
 def update_common_db(common_db_path: str, file_info: dict, analysis_db_path: str, analysis_flags: dict,
                      pragmas: Optional[Dict[str, Any]] = None,
-                     max_retries: int = 30, retry_delay: float = 2.0) -> bool:
+                     max_retries: int = 30, retry_delay: float = 2.0,
+                     run_id: Optional[str] = None) -> bool:
     """Updates the analysis status of a file in the common tracking database to 'COMPLETE'.
-    
-    Uses its own retry loop (same rationale as ``init_common_db``) to handle
-    statement-level "database is locked" errors that the ``@contextmanager``-based
-    retry in ``get_db_connection`` cannot recover from.
+
+    When *run_id* is provided, performs an ownership-guarded update so a late
+    worker cannot clobber a newer run's lock or completed row.
     """
     debug_print(f"TRACE - Starting: update_common_db for {file_info.get('file_path')}")
     overall_start = time.time()
     last_error: Optional[Exception] = None
+    flags_to_store = {k: v for k, v in analysis_flags.items() if k != "force_reanalyze"}
 
     for attempt in range(1, max_retries + 1):
         conn = None
@@ -670,25 +745,49 @@ def update_common_db(common_db_path: str, file_info: dict, analysis_db_path: str
                 check_same_thread=False,
             )
             cursor = conn.cursor()
-            cursor.execute('''
-                UPDATE analyzed_files 
-                SET 
-                    base_dir = ?, file_name = ?, file_extension = ?,
-                    md5_hash = ?, sha256_hash = ?,
-                    analysis_db_path = ?, status = ?, analysis_flags = ?,
-                    analysis_completion_timestamp = CURRENT_TIMESTAMP
-                WHERE file_path = ?
-            ''', (
-                file_info.get('base_dir'),
-                file_info.get('file_name'),
-                file_info.get('file_extension'),
-                file_info.get('md5_hash'),
-                file_info.get('sha256_hash'),
-                analysis_db_path,
-                'COMPLETE',
-                json.dumps(analysis_flags, sort_keys=True),
-                file_info.get('file_path')
-            ))
+            if run_id:
+                cursor.execute('''
+                    UPDATE analyzed_files 
+                    SET 
+                        base_dir = ?, file_name = ?, file_extension = ?,
+                        md5_hash = ?, sha256_hash = ?,
+                        analysis_db_path = ?, status = ?, analysis_flags = ?,
+                        failed_attempts = 0,
+                        analysis_completion_timestamp = CURRENT_TIMESTAMP
+                    WHERE file_path = ? AND status = 'ANALYZING' AND (run_id = ? OR run_id IS NULL)
+                ''', (
+                    file_info.get('base_dir'),
+                    file_info.get('file_name'),
+                    file_info.get('file_extension'),
+                    file_info.get('md5_hash'),
+                    file_info.get('sha256_hash'),
+                    analysis_db_path,
+                    'COMPLETE',
+                    json.dumps(flags_to_store, sort_keys=True),
+                    file_info.get('file_path'),
+                    run_id,
+                ))
+            else:
+                cursor.execute('''
+                    UPDATE analyzed_files 
+                    SET 
+                        base_dir = ?, file_name = ?, file_extension = ?,
+                        md5_hash = ?, sha256_hash = ?,
+                        analysis_db_path = ?, status = ?, analysis_flags = ?,
+                        failed_attempts = 0,
+                        analysis_completion_timestamp = CURRENT_TIMESTAMP
+                    WHERE file_path = ?
+                ''', (
+                    file_info.get('base_dir'),
+                    file_info.get('file_name'),
+                    file_info.get('file_extension'),
+                    file_info.get('md5_hash'),
+                    file_info.get('sha256_hash'),
+                    analysis_db_path,
+                    'COMPLETE',
+                    json.dumps(flags_to_store, sort_keys=True),
+                    file_info.get('file_path'),
+                ))
             conn.commit()
 
             duration = time.time() - overall_start
@@ -727,12 +826,10 @@ def update_common_db(common_db_path: str, file_info: dict, analysis_db_path: str
 
 def _mark_analysis_failed(common_db_path: str, file_path: str,
                           pragmas: Optional[Dict[str, Any]] = None,
-                          max_retries: int = 10, retry_delay: float = 2.0) -> bool:
-    """Sets the status of a file to 'FAILED' in the common tracking database.
-
-    Called when the analysis pipeline encounters an unrecoverable error after
-    locking the file.  Without this, the row stays in 'ANALYZING' until the
-    3-hour stale-lock timeout, blocking other batch instances from retrying.
+                          max_retries: int = 10, retry_delay: float = 2.0,
+                          run_id: Optional[str] = None) -> bool:
+    """Sets the status of a file to 'FAILED' (and increments ``failed_attempts``)
+    iff this worker's *run_id* owns the ``ANALYZING`` lock.
     """
     debug_print(f"TRACE - Starting: _mark_analysis_failed for {file_path}")
     overall_start = time.time()
@@ -748,12 +845,22 @@ def _mark_analysis_failed(common_db_path: str, file_path: str,
                 isolation_level="DEFERRED",
                 check_same_thread=False,
             )
-            conn.execute('''
-                UPDATE analyzed_files
-                SET status = 'FAILED',
-                    analysis_completion_timestamp = CURRENT_TIMESTAMP
-                WHERE file_path = ? AND status = 'ANALYZING'
-            ''', (file_path,))
+            if run_id:
+                conn.execute('''
+                    UPDATE analyzed_files
+                    SET status = 'FAILED',
+                        failed_attempts = COALESCE(failed_attempts, 0) + 1,
+                        analysis_completion_timestamp = CURRENT_TIMESTAMP
+                    WHERE file_path = ? AND status = 'ANALYZING' AND run_id = ?
+                ''', (file_path, run_id))
+            else:
+                conn.execute('''
+                    UPDATE analyzed_files
+                    SET status = 'FAILED',
+                        failed_attempts = COALESCE(failed_attempts, 0) + 1,
+                        analysis_completion_timestamp = CURRENT_TIMESTAMP
+                    WHERE file_path = ? AND status = 'ANALYZING'
+                ''', (file_path,))
             conn.commit()
 
             duration = time.time() - overall_start
@@ -791,43 +898,15 @@ def _mark_analysis_failed(common_db_path: str, file_path: str,
 
 def parse_arguments() -> Optional[dict]:
     """
-    Parses command-line arguments passed to the IDA script using argparse.
+    Parses command-line arguments passed to the IDA script using the shared
+    IDA-free parser in ``deep_extract.cli_args``.
     """
-    parser = argparse.ArgumentParser(description="PE File Context Extractor for IDA Pro")
-    parser.add_argument("--sqlite-db", required=True, help="Absolute path to the SQLite database")
-    
-    # Feature toggles (default True)
-    parser.add_argument("--no-extract-dangerous-apis", action="store_false", dest="extract_dangerous_apis", default=True)
-    parser.add_argument("--no-extract-strings", action="store_false", dest="extract_strings", default=True)
-    parser.add_argument("--no-extract-stack-frame", action="store_false", dest="extract_stack_frame", default=True)
-    parser.add_argument("--no-extract-globals", action="store_false", dest="extract_globals", default=True)
-    parser.add_argument("--no-analyze-loops", action="store_false", dest="analyze_loops", default=True)
-    parser.add_argument("--no-pe-info", action="store_false", dest="extract_pe_info", default=True)
-    parser.add_argument("--no-pe-metadata", action="store_false", dest="extract_pe_metadata", default=True)
-    parser.add_argument("--no-advanced-pe", action="store_false", dest="extract_advanced_pe", default=True)
-    parser.add_argument("--no-runtime-info", action="store_false", dest="extract_runtime_info", default=True)
-    
-    # Config toggles (default False or None)
-    parser.add_argument("--force-reanalyze", action="store_true", default=False)
-    parser.add_argument("--generate-cpp", action="store_true", default=False)
-    parser.add_argument("--cpp-output-dir", type=str, default=None, help="Directory for C++ output files (defaults to extracted_raw_code/ next to db)")
-    parser.add_argument("--generate-asm", action="store_true", default=False)
-    parser.add_argument("--asm-output-dir", type=str, default=None, help="Directory for ASM output files (defaults to same as cpp-output-dir or extracted_raw_code/ next to db)")
-    parser.add_argument("--thunk-depth", type=int, default=None)
-    parser.add_argument("--min-call-conf", type=float, default=None)
-    parser.add_argument("--loop-analysis-max-depth", type=int, default=None)
-    parser.add_argument("--max-xrefs", type=int, default=None)
-
-    # Process argv from IDA
-    # idc.ARGV contains all arguments including script name
-    # We ignore the script name (first argument)
     try:
         argv = idc.ARGV[1:] if len(idc.ARGV) > 1 else []
-        args = parser.parse_args(argv)
-        return vars(args)
-    except SystemExit:
-        extractor_core.debug_print("Argument parsing failed.")
-        return None
+        parsed = cli_args.parse_argv(argv, require_sqlite_db=True)
+        if parsed is None:
+            extractor_core.debug_print("Argument parsing failed.")
+        return parsed
     except Exception as e:
         extractor_core.debug_print(f"ERROR - Argument parsing exception: {str(e)}")
         return None
@@ -853,25 +932,38 @@ def validate_arguments(args: Optional[dict]) -> Optional[dict]:
 
 def prepare_for_analysis(input_file_path, common_db_path, current_args, current_hashes,
                          pragmas: Optional[Dict[str, Any]] = None,
-                         max_retries: int = 30, retry_delay: float = 2.0):
-    """Checks if a file needs to be analyzed and locks it in the common database.
-    
-    Uses its own retry loop (same rationale as ``init_common_db``) for write
-    operations to handle concurrent "database is locked" errors correctly.
-    
-    Returns:
-        True:  File needs analysis and has been locked.
-        False: File does not need analysis (already analyzed, in progress, etc.) -- skip.
-        None:  An error occurred -- caller should treat as failure.
+                         max_retries: int = 30, retry_delay: float = 2.0,
+                         run_id: Optional[str] = None,
+                         lock_timeout_hours: Optional[float] = None,
+                         max_failed_retries: Optional[int] = None):
+    """Checks if a file needs to be analyzed and atomically claims the lock.
+
+    Uses the shared ``tracking_state.decide_file_action`` state machine with
+    SQL UTC lock-age calculation and ``BEGIN IMMEDIATE`` + ``ON CONFLICT(file_path) DO UPDATE``
+    so pre-filter and locker never drift and ``run_id``/``failed_attempts`` are preserved.
     """
     debug_print(f"TRACE - Starting: prepare_for_analysis for {input_file_path}")
     overall_start = time.time()
     last_error: Optional[Exception] = None
 
-    if current_args.get('force_reanalyze'):
+    effective_run_id = run_id or str(uuid.uuid4())
+    effective_lock_timeout = (
+        float(lock_timeout_hours)
+        if lock_timeout_hours is not None
+        else tracking_state.DEFAULT_LOCK_TIMEOUT_HOURS
+    )
+    effective_max_retries = (
+        int(max_failed_retries)
+        if max_failed_retries is not None
+        else tracking_state.DEFAULT_MAX_FAILED_RETRIES
+    )
+    force_reanalyze = bool(current_args.get("force_reanalyze", False))
+    if force_reanalyze:
         debug_print("Forcing re-analysis as per user request. Will attempt to lock file.")
 
-    current_flags = json.dumps(current_args, sort_keys=True)
+    stored_flags_dict = {k: v for k, v in current_args.items() if k != "force_reanalyze"}
+    current_flags = json.dumps(stored_flags_dict, sort_keys=True)
+    current_comp_flags = normalize_comparison_flags(current_args)
 
     for attempt in range(1, max_retries + 1):
         conn = None
@@ -880,72 +972,79 @@ def prepare_for_analysis(input_file_path, common_db_path, current_args, current_
                 common_db_path,
                 pragmas=pragmas,
                 timeout_seconds=20.0,
-                isolation_level="DEFERRED",
+                isolation_level=None,
                 check_same_thread=False,
             )
             cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            tracking_state.ensure_tracking_columns(conn)
 
             cursor.execute('''
-                SELECT status, md5_hash, sha256_hash, analysis_flags, analysis_db_path, analysis_start_timestamp
+                SELECT
+                    status,
+                    md5_hash,
+                    sha256_hash,
+                    analysis_flags,
+                    analysis_db_path,
+                    analysis_start_timestamp,
+                    CASE
+                        WHEN analysis_start_timestamp IS NULL OR analysis_start_timestamp = '' THEN NULL
+                        WHEN julianday(analysis_start_timestamp) IS NULL THEN NULL
+                        ELSE (julianday('now') - julianday(analysis_start_timestamp)) * 24.0
+                    END AS lock_age_hours,
+                    COALESCE(failed_attempts, 0) AS failed_attempts
                 FROM analyzed_files
                 WHERE file_path = ?
             ''', (input_file_path,))
             result = cursor.fetchone()
 
-            needs_analysis = False
-            reason = ""
+            row_dict = None
+            stored_db_path = None
+            if result:
+                stored_db_path = result[4]
+                row_dict = {
+                    "status": result[0],
+                    "md5_hash": result[1],
+                    "sha256_hash": result[2],
+                    "analysis_flags": result[3],
+                    "analysis_db_path": result[4],
+                    "analysis_start_timestamp": result[5],
+                    "lock_age_hours": result[6],
+                    "failed_attempts": int(result[7] or 0),
+                }
 
-            if not result:
-                needs_analysis = True
-                reason = "No previous analysis found."
-            else:
-                status, stored_md5, stored_sha256, stored_flags, stored_db_path, start_time_str = result
-                current_args_norm = {k: v for k, v in current_args.items() if k != 'force_reanalyze'}
+            decision = tracking_state.decide_file_action(
+                row=row_dict,
+                current_hashes=current_hashes,
+                current_comp_flags=current_comp_flags,
+                flags_normalizer=normalize_comparison_flags,
+                force_reanalyze=force_reanalyze,
+                lock_timeout_hours=effective_lock_timeout,
+                max_failed_retries=effective_max_retries,
+            )
 
-                if current_args.get('force_reanalyze'):
-                    needs_analysis = True
-                    reason = "Forcing re-analysis via command-line flag."
-                elif status == 'ANALYZING':
-                    if start_time_str:
-                        try:
-                            lock_time = datetime.strptime(start_time_str.split('.')[0], '%Y-%m-%d %H:%M:%S')
-                            lock_age_hours = (datetime.now() - lock_time).total_seconds() / 3600
-
-                            if lock_age_hours > 3.0:
-                                needs_analysis = True
-                                reason = f"Stale lock found (locked for {lock_age_hours:.1f} hours). Taking over."
-                            else:
-                                debug_print(f"File analysis is already in progress (locked for {lock_age_hours:.1f} hours). Skipping.")
-                                return False
-                        except (ValueError, TypeError):
-                            debug_print(f"Could not parse timestamp '{start_time_str}'. Skipping file to be safe.")
-                            return False
-                    else:
-                        needs_analysis = True
-                        reason = "ANALYZING status found without a start time. Taking over."
-
-                elif current_hashes['md5'] != stored_md5 or current_hashes['sha256'] != stored_sha256:
-                    needs_analysis = True
-                    reason = "File hashes have changed."
-                else:
-                    try:
-                        stored_args = json.loads(stored_flags or '{}')
-                        stored_args_norm = {k: v for k, v in stored_args.items() if k != 'force_reanalyze'}
-                        if current_args_norm != stored_args_norm:
-                            needs_analysis = True
-                            reason = "Analysis flags have changed."
-                    except (json.JSONDecodeError, TypeError):
-                        needs_analysis = True
-                        reason = "Could not parse or compare stored analysis flags."
-
-            if needs_analysis:
-                debug_print(f"{reason} Locking file for analysis.")
+            if decision.needs_analysis:
+                debug_print(f"{decision.reason} Locking file for analysis (run_id={effective_run_id}).")
                 cursor.execute('''
-                    INSERT OR REPLACE INTO analyzed_files (
+                    INSERT INTO analyzed_files (
                         file_path, base_dir, file_name, file_extension,
-                        md5_hash, sha256_hash, status, analysis_flags, 
-                        analysis_db_path, analysis_start_timestamp, analysis_completion_timestamp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, NULL)
+                        md5_hash, sha256_hash, status, analysis_flags,
+                        analysis_db_path, analysis_start_timestamp, analysis_completion_timestamp,
+                        run_id, failed_attempts
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'ANALYZING', ?, ?, CURRENT_TIMESTAMP, NULL, ?, ?)
+                    ON CONFLICT(file_path) DO UPDATE SET
+                        base_dir = excluded.base_dir,
+                        file_name = excluded.file_name,
+                        file_extension = excluded.file_extension,
+                        md5_hash = excluded.md5_hash,
+                        sha256_hash = excluded.sha256_hash,
+                        status = 'ANALYZING',
+                        analysis_flags = excluded.analysis_flags,
+                        analysis_db_path = COALESCE(analyzed_files.analysis_db_path, excluded.analysis_db_path),
+                        analysis_start_timestamp = CURRENT_TIMESTAMP,
+                        analysis_completion_timestamp = NULL,
+                        run_id = excluded.run_id,
+                        failed_attempts = excluded.failed_attempts
                 ''', (
                     input_file_path,
                     os.path.dirname(input_file_path),
@@ -953,18 +1052,30 @@ def prepare_for_analysis(input_file_path, common_db_path, current_args, current_
                     os.path.splitext(input_file_path)[1],
                     current_hashes['md5'],
                     current_hashes['sha256'],
-                    'ANALYZING',
                     current_flags,
-                    stored_db_path if result else None
+                    stored_db_path,
+                    effective_run_id,
+                    decision.next_failed_attempts,
                 ))
-                conn.commit()
+                cursor.execute("COMMIT")
                 duration = time.time() - overall_start
                 if attempt > 1:
                     debug_print(f"TRACE - prepare_for_analysis succeeded after {attempt} attempt(s)")
                 debug_print(f"TRACE - Finished: prepare_for_analysis (needed analysis). Duration: {duration:.4f}s")
                 return True
             else:
-                debug_print("File already analyzed and is up to date. Skipping analysis.")
+                if decision.mark_stale_as_failed and row_dict is not None:
+                    cursor.execute('''
+                        UPDATE analyzed_files
+                        SET status = 'FAILED',
+                            failed_attempts = ?,
+                            analysis_completion_timestamp = CURRENT_TIMESTAMP
+                        WHERE file_path = ? AND status = 'ANALYZING'
+                    ''', (decision.next_failed_attempts, input_file_path))
+                    cursor.execute("COMMIT")
+                else:
+                    cursor.execute("ROLLBACK")
+                debug_print(f"{decision.reason} Skipping analysis.")
                 duration = time.time() - overall_start
                 debug_print(f"TRACE - Finished: prepare_for_analysis (skipped). Duration: {duration:.4f}s")
                 return False
@@ -1040,27 +1151,19 @@ def _profile_track_slowest(profile: Optional[Dict[str, Any]], duration: float, e
 
 
 class _DecompileTimeoutHook(ida_hexrays.Hexrays_Hooks):
-    """Hexrays_Hooks subclass that cancels decompilation when a timeout expires.
-
-    Pipeline callbacks that return microcode error codes (microcode,
-    preoptimized, locopt, glbopt, prealloc) are overridden to check
-    elapsed wall-clock time and return MERR_CANCELED when the budget is
-    exhausted.  The hook is installed/removed per-call via start()/stop().
-    """
-
-    MERR_CANCELED = -18  # ida_hexrays.MERR_CANCELED
+    """Fallback timeout hook for IDA 9.1 - 9.4 (before native ``set_decompiler_timeout``)."""
 
     def __init__(self, timeout_seconds: float):
         super().__init__()
         self._timeout = timeout_seconds
         self._deadline: float = 0.0
+        self._merr_canceled = int(getattr(ida_hexrays, "MERR_CANCELED", -18))
 
     def _check(self) -> int:
         if time.monotonic() >= self._deadline:
-            return self.MERR_CANCELED
+            return self._merr_canceled
         return 0
 
-    # --- pipeline stage callbacks that accept merror_t returns ---
     def microcode(self, mba):
         return self._check()
 
@@ -1084,28 +1187,355 @@ class _DecompileTimeoutHook(ida_hexrays.Hexrays_Hooks):
         self.unhook()
 
 
-def _decompile_function(func, timeout_seconds=None):
-    """Call ida_hexrays.decompile() on the main thread with optional timeout.
+_HX_BATCH_FLAGS = (
+    getattr(ida_hexrays, "DECOMP_NO_WAIT", 0)
+    | getattr(ida_hexrays, "DECOMP_NO_CACHE", 0)
+    | getattr(ida_hexrays, "DECOMP_GXREFS_NOUPD", 0)
+)
 
-    IDA's Hex-Rays decompile() API **must** run on the main thread; calling it
-    from a background thread raises "Function can be called from the main
-    thread only".
 
-    When *timeout_seconds* is given, a Hexrays_Hooks subclass is installed
-    that returns MERR_CANCELED from pipeline-stage callbacks once the
-    deadline expires, causing decompile() to raise DecompilationFailure.
+def _map_hexrays_failure_to_sentinel(hf: Any) -> Tuple[str, Dict[str, Any]]:
+    """Deterministically map ``hexrays_failure_t`` to existing sentinel strings + structured error."""
+    code = int(getattr(hf, "code", 0)) if hf is not None else 0
+    errea = int(getattr(hf, "errea", ida_idaapi.BADADDR)) if hf is not None else ida_idaapi.BADADDR
+    desc = (hf.desc() if hf is not None and hasattr(hf, "desc") else "") or ""
+
+    merr_timeout = getattr(ida_hexrays, "MERR_TIMEOUT", None)
+    merr_canceled = getattr(ida_hexrays, "MERR_CANCELED", -18)
+    merr_ok = getattr(ida_hexrays, "MERR_OK", 0)
+
+    err_entry: Dict[str, Any] = {
+        "stage": "decompile",
+        "merr_code": code,
+        "errea": f"0x{errea:X}" if errea != ida_idaapi.BADADDR else None,
+        "error": desc,
+    }
+    if code in (merr_timeout, merr_canceled):
+        err_entry["reason"] = "timeout"
+        return "Decompilation timed out", err_entry
+    if code == merr_ok:
+        err_entry["reason"] = "returned_none"
+        return "Decompiler returned None", err_entry
+    return f"Decompilation failed: {desc or f'MERR({code})'}", err_entry
+
+
+def _decompile_function(func_ea: int, timeout_seconds: Optional[float] = None) -> Tuple[Any, Any]:
+    """Call Hex-Rays decompilation on the main thread with structured failure + native timeout.
+
+    Uses ``ida_hexrays.set_decompiler_timeout(ms)`` on IDA 9.5+ (restoring prior
+    timeout in ``finally``) and falls back to ``_DecompileTimeoutHook`` on 9.1-9.4.
+    Returns ``(cfuncptr_t | None, hexrays_failure_t)``.
     """
+    ea = func_ea.start_ea if hasattr(func_ea, "start_ea") else int(func_ea)
+    hf = ida_hexrays.hexrays_failure_t()
     if timeout_seconds is not None and timeout_seconds > 0:
+        prev_timeout = ida_compat.set_decompiler_timeout_ms(int(timeout_seconds * 1000))
+        if prev_timeout is not None:
+            try:
+                cfunc = ida_compat.decompile_func_ea(ea, hf, _HX_BATCH_FLAGS)
+                return cfunc, hf
+            finally:
+                ida_compat.set_decompiler_timeout_ms(prev_timeout)
+
         hook = _DecompileTimeoutHook(timeout_seconds)
         hook.start()
         try:
-            return ida_hexrays.decompile(func)
+            cfunc = ida_compat.decompile_func_ea(ea, hf, _HX_BATCH_FLAGS)
+            return cfunc, hf
         finally:
             hook.stop()
-    return ida_hexrays.decompile(func)
+
+    cfunc = ida_compat.decompile_func_ea(ea, hf, _HX_BATCH_FLAGS)
+    return cfunc, hf
 
 
-def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler: bool, options: Dict[str, bool], addr_to_id: Dict[int, int], import_addresses: Optional[set] = None, profile: Optional[Dict[str, Any]] = None, decompile_blacklist: Optional[set] = None) -> Optional[Dict[str, Any]]:
+def _unwrap_cexpr(e: Any) -> Any:
+    while e is not None and e.op in (
+        ida_hexrays.cot_cast,
+        ida_hexrays.cot_ref,
+        ida_hexrays.cot_ptr,
+    ):
+        e = e.x
+    return e
+
+
+def _extract_hexrays_func_facts(cfunc: Any) -> Dict[str, Any]:
+    """Harvest pure-Python facts from *cfunc* BEFORE releasing ``cfuncptr_t``.
+
+    Converts all SWIG objects (``tinfo_t``, ``lvar_t``, ``citem_t``, ``minsn_t``)
+    to plain Python primitives so zero type-info references leak past ``decompiler = None``.
+    """
+    facts: Dict[str, Any] = {
+        "print_dcl": "",
+        "lvars": [],
+        "warnings": [],
+        "mcall_by_ea": {},
+        "jtbl_by_ea": {},
+        "ctree_targets_by_ea": {},
+        "unresolved_sources": {},
+        "string_literals": set(),
+    }
+    try:
+        dcl = cfunc.print_dcl()
+        if dcl:
+            facts["print_dcl"] = ida_lines.tag_remove(dcl).strip()
+    except Exception:
+        pass
+
+    try:
+        for w in cfunc.get_warnings():
+            facts["warnings"].append({
+                "stage": "hexrays_warning",
+                "ea": f"0x{int(w.ea):X}" if w.ea != ida_idaapi.BADADDR else None,
+                "warning_id": int(w.id),
+                "message": str(w.text or ""),
+            })
+            if len(facts["warnings"]) >= constants.MAX_ANALYSIS_ERRORS:
+                break
+    except Exception:
+        pass
+
+    try:
+        stk_delta = int(cfunc.get_stkoff_delta()) if hasattr(cfunc, "get_stkoff_delta") else 0
+        for lv in cfunc.get_lvars():
+            loc = getattr(lv, "location", None)
+            loc_kind = "other"
+            stkoff = None
+            if loc is not None:
+                if hasattr(loc, "is_stkoff") and loc.is_stkoff():
+                    loc_kind = "stk"
+                    stkoff = int(loc.stkoff()) - stk_delta
+                elif hasattr(loc, "is_reg1") and loc.is_reg1():
+                    loc_kind = "reg"
+                elif hasattr(loc, "is_scattered") and loc.is_scattered():
+                    loc_kind = "scattered"
+            tif = getattr(lv, "tif", None)
+            facts["lvars"].append({
+                "name": str(getattr(lv, "name", "") or ""),
+                "type": str(tif.dstr() if tif and hasattr(tif, "dstr") else ""),
+                "width": int(getattr(lv, "width", 0) or 0),
+                "location_kind": loc_kind,
+                "stkoff": stkoff,
+                "is_arg": bool(getattr(lv, "is_arg_var", False)),
+                "is_result": bool(getattr(lv, "is_result_var", False)),
+                "is_thisarg": bool(lv.is_thisarg()) if hasattr(lv, "is_thisarg") else False,
+                "is_used_byref": bool(lv.is_used_byref()) if hasattr(lv, "is_used_byref") else False,
+                "cmt": str(getattr(lv, "cmt", "") or ""),
+            })
+            if len(facts["lvars"]) >= 256:
+                break
+    except Exception:
+        pass
+
+    # Pass A: Microcode visitor (m_call, m_icall, m_jtbl)
+    mba = getattr(cfunc, "mba", None)
+    if mba is not None:
+        try:
+            class _MicroVisitor(ida_hexrays.minsn_visitor_t):
+                def visit_minsn(self) -> int:
+                    ins = self.curins
+                    if ins.ea == ida_idaapi.BADADDR:
+                        return 0
+                    if ins.opcode == ida_hexrays.m_call:
+                        callee = ida_idaapi.BADADDR
+                        if ins.l.t == ida_hexrays.mop_v:
+                            callee = ins.l.g
+                        elif ins.d.t == ida_hexrays.mop_f and ins.d.f is not None:
+                            callee = ins.d.f.callee
+                        if callee != ida_idaapi.BADADDR:
+                            facts["mcall_by_ea"].setdefault(int(ins.ea), set()).add(int(callee))
+                    elif ins.opcode == ida_hexrays.m_jtbl:
+                        cases_op = ins.r if ins.r.t == ida_hexrays.mop_c else (ins.d if ins.d.t == ida_hexrays.mop_c else None)
+                        if cases_op is not None and cases_op.c is not None:
+                            tgts = set()
+                            for bserial in cases_op.c.targets:
+                                blk = mba.get_mblock(bserial)
+                                if blk and blk.start != ida_idaapi.BADADDR:
+                                    tgts.add(int(blk.start))
+                            if tgts:
+                                facts["jtbl_by_ea"][int(ins.ea)] = tgts
+                    return 0
+
+            mba.for_all_insns(_MicroVisitor())
+        except Exception:
+            pass
+
+    # Pass B: Ctree visitor (cot_call, cot_str + cot_obj strings, cot_memptr vtables, cot_asg, cit_return)
+    try:
+        lvars = cfunc.get_lvars()
+        arg_pos = {int(v_idx): pos for pos, v_idx in enumerate(getattr(cfunc, "argidx", []))}
+        lvar_obj_defs: Dict[int, set] = {}
+        lvar_call_defs: Dict[int, int] = {}
+
+        def _collect_obj_leaves(expr: Any, out: set) -> None:
+            expr = _unwrap_cexpr(expr)
+            if expr is None:
+                return
+            if expr.op == ida_hexrays.cot_obj and expr.obj_ea != ida_idaapi.BADADDR:
+                out.add(int(expr.obj_ea))
+            elif expr.op == ida_hexrays.cot_tern:
+                _collect_obj_leaves(expr.y, out)
+                _collect_obj_leaves(expr.z, out)
+
+        def _maybe_record_str_expr(expr: Any) -> None:
+            cur = expr
+            while cur is not None and cur.op in (ida_hexrays.cot_cast, ida_hexrays.cot_ref):
+                cur = cur.x
+            if cur is None:
+                return
+            if cur.op == ida_hexrays.cot_str:
+                s = getattr(cur, "string", "")
+                if s and len(s) > 1:
+                    facts["string_literals"].add(str(s))
+            elif cur.op == ida_hexrays.cot_obj and cur.obj_ea != ida_idaapi.BADADDR:
+                obj_ea = int(cur.obj_ea)
+                flags = ida_bytes.get_full_flags(obj_ea)
+                if ida_bytes.is_strlit(flags):
+                    st = ida_nalt.get_str_type(obj_ea)
+                    if st == ida_idaapi.BADADDR or st < 0:
+                        st = ida_nalt.STRTYPE_C
+                    raw_b = ida_bytes.get_strlit_contents(obj_ea, -1, st)
+                    if raw_b:
+                        dec = extractor_core.safe_decode(raw_b)
+                        if dec and len(dec) > 1:
+                            facts["string_literals"].add(dec)
+                else:
+                    s_u16 = _string_analysis_mod.try_decode_ro_utf16_array(obj_ea)
+                    if s_u16:
+                        facts["string_literals"].add(s_u16)
+
+        class _CtreeVisitor(ida_hexrays.ctree_visitor_t):
+            def __init__(self):
+                super().__init__(ida_hexrays.CV_FAST)
+
+            def visit_expr(self, expr: Any) -> int:
+                if expr.op in (ida_hexrays.cot_str, ida_hexrays.cot_obj):
+                    _maybe_record_str_expr(expr)
+                    return 0
+
+                if expr.op == ida_hexrays.cot_asg:
+                    lhs = _unwrap_cexpr(expr.x)
+                    rhs = _unwrap_cexpr(expr.y)
+                    if lhs is not None and rhs is not None and lhs.op == ida_hexrays.cot_var:
+                        objs = set()
+                        _collect_obj_leaves(rhs, objs)
+                        if objs:
+                            lvar_obj_defs.setdefault(lhs.v.idx, set()).update(objs)
+                        elif rhs.op == ida_hexrays.cot_call:
+                            cal = _unwrap_cexpr(rhs.x)
+                            if cal and cal.op == ida_hexrays.cot_obj:
+                                lvar_call_defs[lhs.v.idx] = int(cal.obj_ea)
+                    return 0
+
+                if expr.op != ida_hexrays.cot_call:
+                    return 0
+
+                if expr.a is not None:
+                    for carg in expr.a:
+                        _maybe_record_str_expr(carg)
+
+                callee = _unwrap_cexpr(expr.x)
+                if callee is None or expr.ea == ida_idaapi.BADADDR:
+                    return 0
+                call_ea = int(expr.ea)
+
+                if callee.op == ida_hexrays.cot_obj:
+                    facts["ctree_targets_by_ea"].setdefault(call_ea, []).append(
+                        (int(callee.obj_ea), "hexrays_cot_obj", 90.0)
+                    )
+                    facts["unresolved_sources"][call_ea] = {
+                        "source_type": "global",
+                        "global_address": int(callee.obj_ea),
+                    }
+                elif callee.op == ida_hexrays.cot_tern:
+                    objs = set()
+                    _collect_obj_leaves(callee, objs)
+                    for t_ea in objs:
+                        facts["ctree_targets_by_ea"].setdefault(call_ea, []).append(
+                            (t_ea, "hexrays_cot_tern", 85.0)
+                        )
+                elif callee.op == ida_hexrays.cot_idx:
+                    base = _unwrap_cexpr(callee.x)
+                    if base and base.op == ida_hexrays.cot_obj:
+                        facts["unresolved_sources"][call_ea] = {
+                            "source_type": "dispatch_table",
+                            "table_address": int(base.obj_ea),
+                        }
+                elif callee.op in (ida_hexrays.cot_memptr, ida_hexrays.cot_memref):
+                    if ida_compat.cexpr_is_vftable(callee):
+                        slot_off = ida_compat.cexpr_memref_byteoff(callee)
+                        facts["unresolved_sources"][call_ea] = {
+                            "source_type": "vftable_slot",
+                            "slot_byte_offset": slot_off,
+                        }
+                elif callee.op == ida_hexrays.cot_var:
+                    v_idx = callee.v.idx
+                    if v_idx in lvar_obj_defs:
+                        for t_ea in lvar_obj_defs[v_idx]:
+                            facts["ctree_targets_by_ea"].setdefault(call_ea, []).append(
+                                (t_ea, "hexrays_lvar_def", 80.0)
+                            )
+                    elif lvars and v_idx < len(lvars) and lvars[v_idx].is_arg_var and v_idx in arg_pos:
+                        facts["unresolved_sources"][call_ea] = {
+                            "source_type": "parameter",
+                            "parameter_index": arg_pos[v_idx],
+                        }
+                    elif v_idx in lvar_call_defs:
+                        facts["unresolved_sources"][call_ea] = {
+                            "source_type": "call_result",
+                            "callee_address": lvar_call_defs[v_idx],
+                        }
+                return 0
+
+        _CtreeVisitor().apply_to(cfunc.body, None)
+    except Exception:
+        pass
+
+    return facts
+
+
+def _collect_function_problems(func_ea: int) -> List[Dict[str, Any]]:
+    """Collect IDA auto-analysis problem markers inside all chunks of *func_ea*."""
+    problems: List[Dict[str, Any]] = []
+    try:
+        problem_types = (
+            (ida_problems.PR_BADSTACK, "PR_BADSTACK"),
+            (ida_problems.PR_NOFOP, "PR_NOFOP"),
+            (ida_problems.PR_ILLADDR, "PR_ILLADDR"),
+        )
+        rangeset = ida_compat.get_func_ranges(func_ea)
+        for rng in rangeset:
+            for p_id, p_name in problem_types:
+                pea = ida_problems.get_problem(p_id, rng.start_ea)
+                while pea != ida_idaapi.BADADDR and pea < rng.end_ea:
+                    problems.append({
+                        "stage": "ida_problems",
+                        "problem": p_name,
+                        "ea": f"0x{int(pea):X}",
+                    })
+                    if len(problems) >= 20:
+                        return problems
+                    pea = ida_problems.get_problem(p_id, pea + 1)
+    except Exception:
+        pass
+    return problems
+
+
+def _process_single_function(
+    ea: int,
+    string_map: Dict[int, Any],
+    has_decompiler: bool,
+    options: Dict[str, Any],
+    addr_to_id: Dict[int, int],
+    import_addresses: Optional[set] = None,
+    profile: Optional[Dict[str, Any]] = None,
+    decompile_blacklist: Optional[set] = None,
+    cfg_map: Optional[Dict[str, set]] = None,
+    excluded_eas: Optional[set] = None,
+    security_cookie_va: Optional[int] = None,
+    cookie_checker_eas: Optional[set] = None,
+    rtti_inventory: Any = None,
+) -> Optional[Dict[str, Any]]:
     """
     Extracts data for a single function.
     
@@ -1120,7 +1550,7 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
     try:
         analysis_errors: List[Dict[str, Any]] = []
 
-        func = ida_funcs.get_func(ea)
+        func = ida_compat.get_func_info(ea)
         if not func:
             return None
 
@@ -1129,11 +1559,17 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
         
         # Extended signature extraction (Precise Prototypes)
         extended_signature = extractor_core.get_extended_function_signature(ea)
+
+        if func.is_oversized:
+            analysis_errors.append({"stage": "ida_analysis", "reason": "oversized_function"})
+
+        # Collect IDA analysis problem markers inside this function's chunks
+        analysis_errors.extend(_collect_function_problems(func.start_ea))
         
         # Assembly extraction
         assembly_start = time.perf_counter()
         assembly_lines = []
-        for curr_ea in idautils.FuncItems(func.start_ea):
+        for curr_ea in ida_compat.iter_func_items(func.start_ea):
             if len(assembly_lines) >= constants.MAX_ASSEMBLY_LINES:
                 break
             disasm = ida_lines.tag_remove(ida_lines.generate_disasm_line(curr_ea))
@@ -1150,10 +1586,10 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
                 "max_lines": constants.MAX_ASSEMBLY_LINES,
             })
 
-        # Decompilation
+        # Decompilation + Single-Pass Hex-Rays Harvesting
         decompiled_code = ""
+        hexrays_facts: Optional[Dict[str, Any]] = None
         if has_decompiler:
-            # Check per-module blacklist before attempting decompilation
             blacklisted = False
             if decompile_blacklist:
                 for pattern in decompile_blacklist:
@@ -1161,7 +1597,7 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
                         blacklisted = True
                         break
             if blacklisted:
-                decompiled_code = f"Decompilation skipped (blacklisted)"
+                decompiled_code = "Decompilation skipped (blacklisted)"
                 extractor_core.debug_print(
                     f"INFO - Skipping decompilation for blacklisted function {demangled_name} at 0x{ea:X}"
                 )
@@ -1169,13 +1605,14 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
             else:
                 decompile_start = time.perf_counter()
                 decompiler = None
+                hf = None
                 try:
-                    func_size = func.end_ea - func.start_ea
-                    if func_size > constants.DECOMPILATION_SIZE_WARNING:
-                        extractor_core.debug_print(f"WARNING - Large function at 0x{ea:X} ({func_size} bytes).")
+                    total_func_size = ida_compat.calc_func_size(func.start_ea)
+                    if total_func_size > constants.DECOMPILATION_SIZE_WARNING:
+                        extractor_core.debug_print(f"WARNING - Large function at 0x{ea:X} ({total_func_size} bytes).")
 
                     extractor_core.debug_print(f"TRACE - Decompiling {demangled_name} at 0x{ea:X}")
-                    decompiler = _decompile_function(func, timeout_seconds=constants.DECOMPILATION_TIMEOUT)
+                    decompiler, hf = _decompile_function(func.start_ea, timeout_seconds=constants.DECOMPILATION_TIMEOUT)
                     if decompiler:
                         decompiled_code = str(decompiler)
                         if not decompiled_code or len(decompiled_code.strip()) < constants.DECOMPILATION_MIN_OUTPUT_LENGTH:
@@ -1184,31 +1621,46 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
                                 f"WARNING - Decompilation produced empty output for {demangled_name} at 0x{ea:X}"
                             )
                             analysis_errors.append({"stage": "decompile", "reason": "empty_output"})
+                        elif options.get("extract_hexrays_details", True):
+                            visit_start = time.perf_counter()
+                            hexrays_facts = _extract_hexrays_func_facts(decompiler)
+                            _profile_add_stage(profile, "hexrays_visit", time.perf_counter() - visit_start, ea, demangled_name)
+                            if hexrays_facts.get("warnings"):
+                                analysis_errors.extend(hexrays_facts["warnings"])
                     else:
-                        decompiled_code = "Decompiler returned None"
+                        decompiled_code, err_entry = _map_hexrays_failure_to_sentinel(hf)
                         extractor_core.debug_print(
-                            f"WARNING - Decompiler returned None for {demangled_name} at 0x{ea:X}"
+                            f"WARNING - Decompilation did not succeed for {demangled_name} at 0x{ea:X}: {decompiled_code}"
                         )
-                        analysis_errors.append({"stage": "decompile", "reason": "returned_none"})
+                        analysis_errors.append(err_entry)
+                except ida_hexrays.DecompilationFailure as df_err:
+                    fail_obj = getattr(df_err, "failure", None)
+                    if fail_obj is None and df_err.args and hasattr(df_err.args[0], "code"):
+                        fail_obj = df_err.args[0]
+                    if fail_obj is None:
+                        fail_obj = hf
+                    decompiled_code, err_entry = _map_hexrays_failure_to_sentinel(fail_obj)
+                    if err_entry.get("merr_code", 0) == 0 and str(df_err):
+                        err_entry["error"] = str(df_err)
+                        decompiled_code = f"Decompilation failed: {df_err}"
+                    extractor_core.debug_print(
+                        f"WARNING - DecompilationFailure for {demangled_name} at 0x{ea:X}: {decompiled_code}"
+                    )
+                    analysis_errors.append(err_entry)
                 except Exception as e:
-                    err_str = str(e)
-                    if "canceled" in err_str.lower():
-                        decompiled_code = "Decompilation timed out"
-                        extractor_core.debug_print(
-                            f"WARNING - Decompilation timed out for {demangled_name} at 0x{ea:X} "
-                            f"(>{constants.DECOMPILATION_TIMEOUT}s)"
-                        )
-                        analysis_errors.append({"stage": "decompile", "reason": "timeout", "timeout_seconds": constants.DECOMPILATION_TIMEOUT})
-                    else:
-                        decompiled_code = f"Decompilation failed: {err_str}"
-                        extractor_core.debug_print(
-                            f"WARNING - Decompilation failed for {demangled_name} at 0x{ea:X}: {err_str}"
-                        )
-                        analysis_errors.append({"stage": "decompile", "error": err_str})
+                    # Never route unexpected Python exceptions through hf.code
+                    exc_type = type(e).__name__
+                    decompiled_code = f"Decompilation failed: {exc_type}: {e}"
+                    extractor_core.debug_print(
+                        f"WARNING - Unexpected decompilation exception for {demangled_name} at 0x{ea:X}: {exc_type}: {e}"
+                    )
+                    analysis_errors.append({
+                        "stage": "decompile_exception",
+                        "exception_type": exc_type,
+                        "error": str(e),
+                    })
                 finally:
-                    # Explicitly release the cfuncptr_t object to free type info references.
-                    # Without this, IDA's type system accumulates leaked refcounts across
-                    # thousands of decompilations, causing "Type info leak" warnings on exit.
+                    # Explicitly release cfuncptr_t after converting all facts to pure Python primitives
                     decompiler = None
                 decompile_duration = time.perf_counter() - decompile_start
                 if decompile_duration >= constants.DECOMPILATION_TIMEOUT_WARNING:
@@ -1219,11 +1671,12 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
         else:
             decompiled_code = "Decompiler not available"
 
-        # Fallback: derive extended_signature from decompiled code when IDA type info was unavailable
-        if not extended_signature and decompiled_code and '{' in decompiled_code:
+        # Prefer Hex-Rays authoritative print_dcl() when pre-decomp IDA type info was unavailable
+        if not extended_signature and hexrays_facts and hexrays_facts.get("print_dcl"):
+            extended_signature = hexrays_facts["print_dcl"]
+        elif not extended_signature and decompiled_code and '{' in decompiled_code:
             try:
                 sig_part = decompiled_code[:decompiled_code.index('{')].rstrip()
-                # Remove leading comment lines (e.g. "// Hidden C++ exception states: ...")
                 lines = [l for l in sig_part.split('\n') if not l.lstrip().startswith('//')]
                 if lines:
                     extended_signature = ' '.join(l.strip() for l in lines if l.strip())
@@ -1233,7 +1686,15 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
         # Cross-references
         xref_start = time.perf_counter()
         try:
-            xref_data = extractor_core.extract_function_xrefs(ea, import_addresses=import_addresses)
+            xref_data = _xref_analysis_mod.extract_function_xrefs(
+                ea,
+                import_addresses=import_addresses,
+                hexrays_facts=hexrays_facts,
+                cfg_map=cfg_map,
+                excluded_eas=excluded_eas,
+                use_interprocedural=bool(options.get("use_interprocedural_analysis", True)),
+                rtti_inventory=rtti_inventory,
+            )
         except Exception as e:
             analysis_errors.append({"stage": "xrefs", "error": str(e)})
             xref_data = {
@@ -1241,6 +1702,7 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
                 "outbound_xrefs": [],
                 "vtable_contexts": [],
                 "global_var_accesses": [],
+                "switches": [],
             }
         _profile_add_stage(profile, "xrefs", time.perf_counter() - xref_start, ea, demangled_name)
         
@@ -1254,15 +1716,11 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
             except (ValueError, TypeError):
                 continue
             
-            # Resolve the containing function for the source address
-            source_func = ida_funcs.get_func(source_ea)
-            if source_func:
-                # Source is a function - resolve start for consistent ID/Name
-                func_start = source_func.start_ea
-                clean_name = extractor_core.get_raw_function_name(func_start)
-                func_id = addr_to_id.get(func_start)
+            source_func_start = ida_compat.get_func_start(source_ea)
+            if source_func_start != ida_idaapi.BADADDR:
+                clean_name = extractor_core.get_raw_function_name(source_func_start)
+                func_id = addr_to_id.get(source_func_start)
             else:
-                # Source is data or code outside a function
                 clean_name = extractor_core.get_raw_function_name(source_ea)
                 func_id = None
             
@@ -1284,19 +1742,13 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
             except (ValueError, TypeError):
                 target_ea = 0
                 
-            # If internal, resolve to function start for consistent ID/Name resolution
-            target_func = ida_funcs.get_func(target_ea) if target_ea else None
+            target_func_start = ida_compat.get_func_start(target_ea) if target_ea else ida_idaapi.BADADDR
             
-            if target_func:
-                # Case 1: Target is an internal function
-                func_start = target_func.start_ea
-                clean_name = extractor_core.get_raw_function_name(func_start)
-                func_id = addr_to_id.get(func_start)
+            if target_func_start != ida_idaapi.BADADDR:
+                clean_name = extractor_core.get_raw_function_name(target_func_start)
+                func_id = addr_to_id.get(target_func_start)
             else:
-                # Case 2: Target is data or an external import
                 clean_name = extractor_core.get_raw_function_name(target_ea) if target_ea else xref.get('function_name', '')
-                
-                # Set ID to null for non-functions
                 func_id = None
             
             simple_outbound.append({
@@ -1322,9 +1774,11 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
                 loop_analysis = None
                 analysis_errors.append({"stage": "loop_analysis", "error": str(e)})
             _profile_add_stage(profile, "loop_analysis", time.perf_counter() - loop_start, ea, demangled_name)
-        # Normalize absent loop analysis to a stable JSON object shape
         if loop_analysis is None:
             loop_analysis = {"loops": [], "loop_count": 0, "analysis_available": False}
+        # Attach intra-function switch structures without polluting function_xrefs
+        if xref_data.get("switches"):
+            loop_analysis["switches"] = xref_data["switches"]
 
         global_accesses = None
         if options.get('extract_globals'):
@@ -1336,18 +1790,27 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
         if options.get('extract_stack_frame'):
             stack_start = time.perf_counter()
             try:
-                stack_frame = extractor_core.extract_stack_frame_info(ea)
+                stack_frame = _stack_analysis_mod.extract_stack_frame_info(
+                    ea,
+                    security_cookie_va=security_cookie_va,
+                    cookie_checker_eas=cookie_checker_eas,
+                )
             except Exception as e:
                 stack_frame = None
                 analysis_errors.append({"stage": "stack_frame", "error": str(e)})
             _profile_add_stage(profile, "stack_frame", time.perf_counter() - stack_start, ea, demangled_name)
         if stack_frame is None:
             stack_frame = {"local_vars_size": None, "args_size": None, "has_canary": None, "analysis_available": False}
+        if hexrays_facts and hexrays_facts.get("lvars"):
+            stack_frame["hexrays_lvars"] = hexrays_facts["lvars"]
 
         string_literals = None
         if options.get('extract_strings'):
             strings_start = time.perf_counter()
-            string_literals = list(string_map.get(ea, []))
+            merged_strings = set(string_map.get(ea, []))
+            if hexrays_facts and hexrays_facts.get("string_literals"):
+                merged_strings.update(hexrays_facts["string_literals"])
+            string_literals = sorted(merged_strings)
             _profile_add_stage(profile, "string_literals", time.perf_counter() - strings_start, ea, demangled_name)
         if string_literals is None:
             string_literals = []
@@ -1401,7 +1864,9 @@ def _process_single_function(ea: int, string_map: Dict[int, Any], has_decompiler
             'stack_frame': json_safety.to_json_safe(stack_frame, field_name="stack_frame"),
             'string_literals': json_safety.safe_serialize_strings(string_literals, "string_literals"),
             'dangerous_api_calls': dangerous_calls,
-            'analysis_errors': json_safety.to_json_safe(analysis_errors, max_list_items=100, field_name="analysis_errors"),
+            'analysis_errors': json_safety.to_json_safe(
+                analysis_errors, max_list_items=constants.MAX_ANALYSIS_ERRORS, field_name="analysis_errors"
+            ),
             '_raw_simple_inbound': simple_inbound,
             '_raw_simple_outbound': simple_outbound,
             '_raw_global_accesses': global_accesses,
@@ -1427,12 +1892,16 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
         'extract_stack_frame': kwargs.get('extract_stack_frame', True),
         'extract_globals': kwargs.get('extract_globals', True),
         'analyze_loops': kwargs.get('analyze_loops', True),
+        'extract_hexrays_details': kwargs.get('extract_hexrays_details', True),
+        'use_interprocedural_analysis': kwargs.get('use_interprocedural_analysis', True),
         'loop_analysis_max_depth': kwargs.get('loop_analysis_max_depth'),
         'max_xrefs': kwargs.get('max_xrefs'),
     }
 
     profile_enabled = get_log_level() in ("TRACE", "DEBUG")
     profile = _init_profile_stats() if profile_enabled else None
+    load_config_ptrs = kwargs.get('load_config_ptrs') or {}
+    thunk_depth_opt = kwargs.get('thunk_depth')
     
     try:
         input_file_path = ida_nalt.get_input_file_path()
@@ -1441,32 +1910,47 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
         file_name = os.path.basename(input_file_path)
         _, file_extension = os.path.splitext(file_name)
 
-        # Resolve per-module decompilation blacklist
+        # Resolve per-module decompilation blacklist (empty by default)
         decompile_blacklist = constants.DECOMPILATION_BLACKLIST.get(file_name.lower())
         if decompile_blacklist:
             debug_print(f"INFO - Decompilation blacklist active for {file_name}: {len(decompile_blacklist)} pattern(s)")
         
         string_map_start = time.perf_counter()
-        string_map = extractor_core.build_string_map() if options['extract_strings'] else {}
+        string_map = (
+            _string_analysis_mod.build_string_map(input_file_sha256=hashes.get('sha256'))
+            if options['extract_strings'] else {}
+        )
         _profile_add_stage(profile, "build_string_map", time.perf_counter() - string_map_start)
         
-        # Enumerate functions once (IDA generators can be expensive on large binaries)
+        # Enumerate functions once via ida_compat (avoids deprecated idautils.Functions)
         enum_start = time.perf_counter()
-        function_addresses = list(idautils.Functions())
+        function_addresses = list(ida_compat.iter_functions())
         _profile_add_stage(profile, "enumerate_functions", time.perf_counter() - enum_start)
         num_functions = len(function_addresses)
         
         # Pre-calculate address to ID map for internal cross-references
-        # SQLite PRIMARY KEYs start at 1
         addr_map_start = time.perf_counter()
         addr_to_id = {ea: i + 1 for i, ea in enumerate(function_addresses)}
         _profile_add_stage(profile, "build_addr_map", time.perf_counter() - addr_map_start)
         
-        # Pre-build import address set once (avoids rebuilding per-function in xref analysis)
+        # Pre-build import address set once
         import_set_start = time.perf_counter()
         pre_delay_addrs = kwargs.get('delay_import_addresses') or None
         import_addresses = extractor_core.build_import_address_set(pre_delay_addrs)
         _profile_add_stage(profile, "build_import_address_set", time.perf_counter() - import_set_start)
+
+        # Pre-build structural PE LoadConfig CFG/XFG & GS cookie-checker maps once per module
+        security_cookie_va = load_config_ptrs.get("security_cookie")
+        cookie_checker_eas = _stack_analysis_mod.discover_gs_cookie_checkers(security_cookie_va)
+        cfg_map = _xref_analysis_mod.build_cfg_dispatch_map(load_config_ptrs, max_depth=thunk_depth_opt)
+        excluded_eas = cfg_map.get("all_slots", set()) | cookie_checker_eas
+
+        # Pre-build lean RTTI / local-type VTable inventory once per module and wire into extraction
+        rtti_inv = None
+        try:
+            rtti_inv = _rtti_inventory.build_rtti_inventory()
+        except Exception as rtti_err:
+            debug_print(f"TRACE - RTTI inventory build skipped: {rtti_err}")
         
         # Adaptive batch sizing
         if num_functions < constants.SMALL_BINARY_THRESHOLD:
@@ -1532,12 +2016,11 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
             ))
             conn.commit()
 
-            # Reanalyze
+            # Reanalyze via ida_compat (non-deprecated reanalyze_function_ea on IDA 9.4+)
             debug_print("Reanalyzing all functions...")
             reanalyze_start = time.perf_counter()
             for ea in function_addresses:
-                f = ida_funcs.get_func(ea)
-                if f: ida_funcs.reanalyze_function(f)
+                ida_compat.reanalyze_function(ea)
             _profile_add_stage(profile, "reanalyze_functions", time.perf_counter() - reanalyze_start)
             
             # Process functions -- use a single enclosing transaction so that
@@ -1572,7 +2055,21 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
                 for idx, ea in enumerate(function_addresses):
                     func_total_start = time.perf_counter()
                     debug_print(f"TRACE - [{idx+1}/{len(function_addresses)}] Processing 0x{ea:X}: {extractor_core.get_raw_function_name(ea)}")
-                    func_data = _process_single_function(ea, string_map, has_decompiler, options, addr_to_id, import_addresses=import_addresses, profile=profile, decompile_blacklist=decompile_blacklist)
+                    func_data = _process_single_function(
+                        ea,
+                        string_map,
+                        has_decompiler,
+                        options,
+                        addr_to_id,
+                        import_addresses=import_addresses,
+                        profile=profile,
+                        decompile_blacklist=decompile_blacklist,
+                        cfg_map=cfg_map,
+                        excluded_eas=excluded_eas,
+                        security_cookie_va=security_cookie_va,
+                        cookie_checker_eas=cookie_checker_eas,
+                        rtti_inventory=rtti_inv,
+                    )
                     func_total_duration = time.perf_counter() - func_total_start
                     if profile_enabled:
                         func_name = extractor_core.get_raw_function_name(ea)
@@ -1649,18 +2146,39 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
                         progress.update(functions_processed_count)
                         progress.log_progress(batch_num=current_batch)
                 
-                # Populate structured globals table (enrich with IDA segment/item info).
+                # Post-decompilation synthetic/decompiler string delta update
+                if has_decompiler and options.get('extract_strings'):
+                    try:
+                        str_deltas = _string_analysis_mod.collect_post_decompile_string_deltas(string_map)
+                        if str_deltas:
+                            for delta_ea, new_strs in str_deltas.items():
+                                fid = addr_to_id.get(delta_ea)
+                                if fid is None:
+                                    continue
+                                row = cursor.execute(
+                                    "SELECT string_literals FROM functions WHERE function_id = ?", (fid,)
+                                ).fetchone()
+                                existing_list = json.loads(row[0]) if (row and row[0]) else []
+                                merged_list = sorted(set(existing_list) | set(new_strs))
+                                cursor.execute(
+                                    "UPDATE functions SET string_literals = ? WHERE function_id = ?",
+                                    (json_safety.safe_serialize_strings(merged_list, "string_literals"), fid),
+                                )
+                    except Exception as delta_err:
+                        debug_print(f"WARNING - Post-decompile string delta update failed: {delta_err}")
+
+                # Populate structured globals table (enrich with ida_compat SegInfo + item size).
                 if options.get('extract_globals') and global_acc:
                     try:
                         import ida_segment as _ida_segment
                         import ida_bytes as _ida_bytes
                         global_rows = []
                         for ea, info in global_acc.items():
-                            seg = _ida_segment.getseg(ea)
+                            seg = ida_compat.get_segment_info(ea)
                             if seg is None:
                                 continue
                             writable = bool(seg.perm & _ida_segment.SEGPERM_WRITE)
-                            section = _ida_segment.get_segm_name(seg)
+                            section = seg.name
                             try:
                                 size = int(_ida_bytes.get_item_size(ea))
                             except Exception:
@@ -1733,12 +2251,18 @@ def handle_database_setup(config: AnalysisConfig) -> Optional[bool]:
             extractor_core.debug_print("ERROR - Failed to initialize common database. Aborting.")
             return None
         
+        if not config.run_id:
+            config.run_id = str(uuid.uuid4())
+
         prepare_result = prepare_for_analysis(
             str(config.input_file_path),
             str(config.common_db_path),
             config.to_dict(),
             config.file_hashes,
             pragmas=config.get_common_db_pragmas(),
+            run_id=config.run_id,
+            lock_timeout_hours=config.lock_timeout_hours,
+            max_failed_retries=config.max_failed_retries,
         )
         if prepare_result is None:
             # Error occurred during preparation
@@ -1799,10 +2323,13 @@ def handle_database_updates(config: AnalysisConfig, pe_data: Dict[str, Any]) -> 
         file_info = build_file_info_dict(config, pe_data)
         
         storage_dir = config.common_db_path.parent
-        analysis_db_path_rel = os.path.relpath(
-            str(config.sqlite_db_path),
-            str(storage_dir)
-        ).replace('\\', '/')
+        try:
+            analysis_db_path_rel = os.path.relpath(
+                str(config.sqlite_db_path),
+                str(storage_dir)
+            ).replace('\\', '/')
+        except ValueError:
+            analysis_db_path_rel = str(config.sqlite_db_path).replace('\\', '/')
         
         success = update_common_db(
             str(config.common_db_path),
@@ -1810,6 +2337,7 @@ def handle_database_updates(config: AnalysisConfig, pe_data: Dict[str, Any]) -> 
             analysis_db_path_rel,
             config.to_dict(),
             pragmas=config.get_common_db_pragmas(),
+            run_id=config.run_id,
         )
         return success
     except Exception as e:
@@ -1879,19 +2407,19 @@ def generate_output_files(config: AnalysisConfig, sqlite_db_path: str) -> Tuple[
             # are released as soon as each row is processed.
             _CPP_COLS = ('function_id', 'function_name', 'function_signature',
                          'function_signature_extended', 'mangled_name',
-                         'assembly_code', 'decompiled_code')
+                         'assembly_code', 'decompiled_code', 'function_flags')
             cursor.execute(f'''
                 SELECT function_id, function_name, function_signature,
                        function_signature_extended, mangled_name, assembly_code,
-                       decompiled_code
+                       decompiled_code, function_flags
                 FROM functions
                 WHERE {constants.DECOMPILATION_FAILURE_SQL_FILTER}
             ''')
             functions_for_cpp = [dict(zip(_CPP_COLS, row)) for row in cursor]
 
-            _FAIL_COLS = ('function_id', 'function_name', 'mangled_name', 'assembly_code')
+            _FAIL_COLS = ('function_id', 'function_name', 'mangled_name', 'assembly_code', 'function_flags')
             cursor.execute(f'''
-                SELECT function_id, function_name, mangled_name, assembly_code
+                SELECT function_id, function_name, mangled_name, assembly_code, function_flags
                 FROM functions
                 WHERE function_name IS NOT NULL
                 AND ({constants.DECOMPILATION_FAILURE_SQL_MATCH})
@@ -1949,13 +2477,13 @@ def generate_asm_output_files(config: AnalysisConfig, sqlite_db_path: str) -> in
                 'function_id', 'function_address', 'function_name', 'function_signature',
                 'function_signature_extended', 'mangled_name',
                 'assembly_code', 'simple_inbound_xrefs', 'simple_outbound_xrefs',
-                'string_literals', 'dangerous_api_calls',
+                'string_literals', 'dangerous_api_calls', 'function_flags',
             )
             cursor.execute('''
                 SELECT function_id, function_address, function_name, function_signature,
                        function_signature_extended, mangled_name,
                        assembly_code, simple_inbound_xrefs, simple_outbound_xrefs,
-                       string_literals, dangerous_api_calls
+                       string_literals, dangerous_api_calls, function_flags
                 FROM functions
                 WHERE assembly_code IS NOT NULL AND assembly_code != ''
                 ORDER BY function_id
@@ -2001,7 +2529,7 @@ def check_dependencies() -> Dict[str, Any]:
         capabilities['features_disabled'].extend(['Rich header analysis', 'Delay-load imports'])
     
     try:
-        if ida_hexrays.init_hexrays_plugin():
+        if ida_compat.is_decompiler_usable():
             capabilities['hexrays'] = True
             capabilities['features_available'].append('Hex-Rays decompilation')
         else:
@@ -2058,9 +2586,18 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
         ida_auto.auto_wait()
         timer.end_phase("ida_auto_analysis", f"IDA auto-analysis complete")
         
-        idb_cache_path_abs = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
         storage_dir = config.sqlite_db_path.parent
-        idb_cache_path = os.path.relpath(idb_cache_path_abs, str(storage_dir)).replace('\\', '/')
+        if config.no_keep_idb:
+            idb_cache_path = None
+        else:
+            raw_idb_path = config.idb_cache_path or ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
+            if raw_idb_path:
+                try:
+                    idb_cache_path = os.path.relpath(raw_idb_path, str(storage_dir)).replace('\\', '/')
+                except ValueError:
+                    idb_cache_path = str(raw_idb_path).replace('\\', '/')
+            else:
+                idb_cache_path = None
         config.idb_cache_path = idb_cache_path
         
         try:
@@ -2069,12 +2606,7 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
         except OSError:
             file_modified_date_str = None
         
-        has_decompiler = False
-        try:
-            if ida_hexrays.init_hexrays_plugin():
-                has_decompiler = True
-        except Exception:
-            pass
+        has_decompiler = ida_compat.is_decompiler_usable()
         
         # PE extraction (requires pefile). If unavailable, proceed with IDA-only extraction.
         version_info: Dict[str, Any] = {}
@@ -2082,18 +2614,26 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
         advanced_pe_info: Dict[str, Any] = {"rich_header": {}, "tls_callbacks": []}
         runtime_info: Dict[str, Any] = {}
         delay_import_addresses: set = set()
+        load_config_ptrs: Dict[str, Optional[int]] = {}
 
+        # Imports/Exports
+        raw_imports_list = []
         if extractor_core.pefile is None:
             debug_print("WARNING - 'pefile' not installed; skipping PE parsing-dependent extraction.")
-            # Disable pefile-dependent toggles for this run to avoid partial data assumptions downstream.
             config.extract_pe_info = False
             config.extract_pe_metadata = False
             config.extract_advanced_pe = False
             config.extract_runtime_info = False
+            load_config_ptrs = _pe_metadata_mod.extract_load_config_security_pointers(None)
+            raw_imports_list = _pe_metadata_mod.extract_imports(None)
         else:
             pe_object = None
             try:
                 pe_object = extractor_core.pefile.PE(str(config.input_file_path), fast_load=False)
+
+                # Always extract LoadConfig security pointers (decoupled from --no-pe-metadata)
+                load_config_ptrs = _pe_metadata_mod.extract_load_config_security_pointers(pe_object)
+                raw_imports_list = _pe_metadata_mod.extract_imports(pe_object)
 
                 version_info = extractor_core.extract_version_info(pe_object) if config.extract_pe_info else {}
                 pe_metadata = extractor_core.extract_pe_metadata(pe_object) if config.extract_pe_metadata else {}
@@ -2105,7 +2645,7 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
 
                 # Pre-compute delay-load import addresses while PE object is open
                 # to avoid a redundant PE parse in build_import_address_set
-                delay_import_addresses: set = set()
+                delay_import_addresses = set()
                 try:
                     if hasattr(pe_object, 'DIRECTORY_ENTRY_DELAY_IMPORT'):
                         ida_base = ida_nalt.get_imagebase()
@@ -2131,9 +2671,12 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
             
         # Imports/Exports
         timer.start_phase("import_export_extraction")
-        raw_imports_list = extractor_core.extract_imports()
         exports_list = extractor_core.extract_exports()
-        imports_list = combine_imports(raw_imports_list, runtime_info.get('delay_load_imports', []))
+        imports_list = combine_imports(
+            raw_imports_list,
+            runtime_info.get('delay_load_imports', []),
+            delay_import_addresses=delay_import_addresses,
+        )
         
         imports_json = json_safety.to_json_safe(imports_list, max_list_items=1000, field_name="imports")
         exports_json = json_safety.to_json_safe(exports_list, max_list_items=5000, field_name="exports")
@@ -2151,6 +2694,8 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
             file_modified_date_str, idb_cache_path, has_decompiler,
             db_pragmas=config.get_sqlite_pragmas(),
             delay_import_addresses=delay_import_addresses,
+            load_config_ptrs=load_config_ptrs,
+            thunk_depth=config.thunk_depth,
             **analysis_args
         )
         
@@ -2237,4 +2782,5 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
                 str(config.common_db_path),
                 str(config.input_file_path),
                 pragmas=config.get_common_db_pragmas(),
+                run_id=config.run_id,
             )

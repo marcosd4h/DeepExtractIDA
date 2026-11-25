@@ -28,6 +28,7 @@ except ImportError:
     ida_gdl = None
 
 from . import constants
+from . import ida_compat
 from .logging_utils import debug_print, _cached_getseg
 from .vtable_analysis import is_valid_function_pointer
 from .thunk_analysis import resolve_thunk_target
@@ -62,196 +63,64 @@ def analyze_jump_table(instruction_ea: int) -> Tuple[List[int], float, Dict[str,
     }
     
     try:
-        # Try to get switch info from IDA (highest confidence)
-        si = ida_nalt.switch_info_t()
-        if ida_nalt.get_switch_info(si, instruction_ea):
-            # IDA detected a switch statement
+        # Canonical IDA switch analysis via ida_nalt.get_switch_info + ida_xref.calc_switch_cases
+        si = ida_compat.get_switch_info(instruction_ea)
+        if si is not None:
             debug_print(f"TRACE - Found switch info at 0x{instruction_ea:X}")
             detection_info['method'] = 'ida_switch_info'
-            confidence_score = 95.0  # High confidence for IDA-detected switches
+            confidence_score = 95.0
             detection_info['confidence_factors'].append('ida_detected_switch')
-            
-            # Get all switch targets
-            # First try using xrefs
-            found_via_xrefs = False
-            for xref in idautils.XrefsFrom(instruction_ea):
-                if xref.type in [ida_xref.fl_JN, ida_xref.fl_JF]:
-                    if xref.to != ida_idaapi.BADADDR:
-                        targets.append(xref.to)
-                        found_via_xrefs = True
-            
-            # If no xrefs, fallback to switch_info_t methods
-            if not found_via_xrefs:
-                for i in range(si.get_jtable_size()):
-                    try:
-                        # Use get_switch_target if available (IDA 7.0+)
-                        if hasattr(ida_nalt, 'get_switch_target'):
-                            target_ea = ida_nalt.get_switch_target(instruction_ea, i)
-                        elif hasattr(si, 'get_jtable_element_ea'):
-                            target_ea = si.get_jtable_element_ea(instruction_ea, i)
-                        else:
-                            # Manual fallback with support for relative addresses (IDA 9.0 compatibility)
-                            # Handle relative addressing (SWI_RELADDR) and manual table reading
-                            element_size = si.get_jtable_element_size()
-                            element_ea = si.jumps + i * element_size
-                            
-                            if element_size == 4:
-                                val = ida_bytes.get_dword(element_ea)
-                            elif element_size == 8:
-                                val = ida_bytes.get_qword(element_ea)
-                            else:
-                                val = 0
-                                
-                            # Check flags robustly
-                            swi_reladdr = getattr(ida_nalt, 'SWI_RELADDR', 0x01)
-                            swi_signed = getattr(ida_nalt, 'SWI_SIGNED', 0x02)
-                            
-                            if si.flags & swi_signed:
-                                if element_size == 4:
-                                    val = ida_idaapi.as_signed(val, 32)
-                                elif element_size == 8:
-                                    val = ida_idaapi.as_signed(val, 64)
-                                    
-                            if si.flags & swi_reladdr:
-                                target_ea = (si.elbase + val) & 0xFFFFFFFFFFFFFFFF
-                            else:
-                                target_ea = val
-                    except Exception:
-                        target_ea = ida_idaapi.BADADDR
-                    
-                    if target_ea != ida_idaapi.BADADDR:
-                        targets.append(target_ea)
-            
-            if len(targets) > 0:
+            detection_info['ncases'] = int(getattr(si, 'ncases', 0) or 0)
+
+            seen_targets = set()
+            res = ida_compat.calc_switch_cases(instruction_ea, si)
+            if res is not None and hasattr(res, 'targets'):
+                for target_ea in res.targets:
+                    if target_ea != ida_idaapi.BADADDR and target_ea not in seen_targets:
+                        seen_targets.add(int(target_ea))
+                        targets.append(int(target_ea))
+
+            # Include default target when defined
+            defjump = getattr(si, 'defjump', ida_idaapi.BADADDR)
+            has_default = si.has_default() if hasattr(si, 'has_default') else (defjump != ida_idaapi.BADADDR)
+            if has_default and defjump != ida_idaapi.BADADDR:
+                detection_info['default_ea'] = int(defjump)
+                if int(defjump) not in seen_targets:
+                    seen_targets.add(int(defjump))
+                    targets.append(int(defjump))
+
+            # Fallback to jump xrefs only if calc_switch_cases returned nothing
+            if not targets:
+                for xref in idautils.XrefsFrom(instruction_ea):
+                    if xref.type in (ida_xref.fl_JN, ida_xref.fl_JF):
+                        if xref.to != ida_idaapi.BADADDR and int(xref.to) not in seen_targets:
+                            seen_targets.add(int(xref.to))
+                            targets.append(int(xref.to))
+
+            if targets:
                 detection_info['confidence_factors'].append(f'ida_switch_targets_{len(targets)}')
-            
-            debug_print(f"TRACE - Switch at 0x{instruction_ea:X} has {len(targets)} targets with {confidence_score:.1f}% confidence (IDA detected)")
-            
-        else:
-            # Manual jump table detection with confidence scoring
-            targets, confidence_score, detection_info = detect_manual_jump_table(instruction_ea)
-            
+            debug_print(f"TRACE - Switch at 0x{instruction_ea:X} has {len(targets)} targets (IDA calc_switch_cases)")
+
     except Exception as e:
         import traceback
         debug_print(f"ERROR - Error analyzing jump table at 0x{instruction_ea:X}: {str(e)}")
         debug_print(traceback.format_exc())
         detection_info['warnings'].append(f'analysis_error: {str(e)}')
-    
+
     return targets, confidence_score, detection_info
 
 
 def detect_manual_jump_table(instruction_ea):
+    """Retired legacy stub preserved only for backwards-compatible exports.
+
+    Switch/jump-table recovery now uses IDA's canonical ``calc_switch_cases``
+    and Hex-Rays ``m_jtbl`` microcode instead of heuristic table scanning.
     """
-    Manually detects jump tables that IDA might have missed.
-    
-    Includes confidence scoring to reduce false positives.
-    
-    :param instruction_ea: The instruction address to analyze
-    :return: Tuple of (targets_list, confidence_score, detection_info)
-    """
-    targets = []
-    confidence_score = 0.0
-    detection_info = {
-        'method': 'manual',
+    return [], 0.0, {
+        'method': 'retired',
         'confidence_factors': [],
-        'warnings': []
+        'warnings': ['detect_manual_jump_table_retired'],
     }
-    
-    try:
-        # Check if this is an indirect jump instruction
-        if not is_indirect_jump_instruction(instruction_ea):
-            return targets, 0.0, detection_info
-        
-        detection_info['confidence_factors'].append('is_indirect_jump')
-        confidence_score += 20.0
-        
-        # Look for patterns like:
-        # jmp [reg*4 + table_base]
-        # jmp [table_base + reg*4]
-        
-        # Get the operand that contains the jump target
-        insn = ida_ua.insn_t()
-        if not ida_ua.decode_insn(insn, instruction_ea):
-            return targets, confidence_score, detection_info
-        
-        if insn.Op1.type == ida_ua.o_displ or insn.Op1.type == ida_ua.o_phrase:
-            # This is a displacement or phrase operand, might be a jump table
-            base_addr = insn.Op1.addr if hasattr(insn.Op1, 'addr') else 0
-            
-            if base_addr and ida_bytes.is_mapped(base_addr):
-                detection_info['confidence_factors'].append('has_mapped_base_address')
-                confidence_score += 20.0
-                
-                # Check if base address is in a data segment (higher confidence)
-                seg = _cached_getseg(base_addr)
-                if seg:
-                    seg_name = ida_segment.get_segm_name(seg)
-                    if seg_name in ['.rdata', '.rodata', '.data']:
-                        detection_info['confidence_factors'].append(f'base_in_data_segment_{seg_name}')
-                        confidence_score += 20.0
-                
-                # Try to read potential jump table entries
-                ptr_size = 8 if ida_ida.inf_is_64bit() else 4
-                max_entries = constants.JUMP_TABLE_MAX_ENTRIES
-                
-                consecutive_misses = 0
-                MAX_MISSES = constants.JUMP_TABLE_MAX_MISSES
-                valid_targets_found = 0
-                
-                for i in range(max_entries):
-                    entry_addr = base_addr + (i * ptr_size)
-                    if not ida_bytes.is_mapped(entry_addr):
-                        break
-                    
-                    if ptr_size == 8:
-                        target = ida_bytes.get_qword(entry_addr)
-                    else:
-                        target = ida_bytes.get_dword(entry_addr)
-                    
-                    # Check if target looks like a valid code address
-                    if target and ida_bytes.is_mapped(target) and ida_bytes.is_code(ida_bytes.get_full_flags(target)):
-                        # Additional validation: check if target is in same segment as caller
-                        target_seg = _cached_getseg(target)
-                        caller_seg = _cached_getseg(instruction_ea)
-                        
-                        if target_seg and caller_seg and target_seg.start_ea == caller_seg.start_ea:
-                            detection_info['confidence_factors'].append('target_in_same_segment')
-                            confidence_score += 2.0  # Small boost per valid target
-                        
-                        targets.append(target)
-                        valid_targets_found += 1
-                        consecutive_misses = 0
-                    else:
-                        consecutive_misses += 1
-                        if consecutive_misses >= MAX_MISSES:
-                            # assume end of sparse table
-                            break
-                
-                # Confidence based on number of valid targets found
-                if valid_targets_found >= 5:
-                    detection_info['confidence_factors'].append(f'multiple_valid_targets_{valid_targets_found}')
-                    confidence_score += 30.0
-                elif valid_targets_found >= 3:
-                    detection_info['confidence_factors'].append(f'several_valid_targets_{valid_targets_found}')
-                    confidence_score += 20.0
-                elif valid_targets_found >= 1:
-                    detection_info['confidence_factors'].append(f'few_valid_targets_{valid_targets_found}')
-                    confidence_score += 10.0
-                else:
-                    detection_info['warnings'].append('no_valid_targets_found')
-                
-                # Cap confidence at 100
-                confidence_score = min(100.0, confidence_score)
-                
-                debug_print(f"TRACE - Manual jump table detection at 0x{instruction_ea:X} found {len(targets)} targets with {confidence_score:.1f}% confidence")
-        
-    except Exception as e:
-        import traceback
-        debug_print(f"ERROR - Error in manual jump table detection at 0x{instruction_ea:X}: {str(e)}")
-        debug_print(traceback.format_exc())
-        detection_info['warnings'].append(f'detection_error: {str(e)}')
-    
-    return targets, confidence_score, detection_info
 
 
 def is_indirect_jump_instruction(ea: int) -> bool:
@@ -270,74 +139,191 @@ def is_indirect_jump_instruction(ea: int) -> bool:
     return False
 
 
-def analyze_indirect_calls(ea, target_addr, import_addresses=None):
+def _resolve_via_regfinder(
+    ea: int,
+    insn: Any,
+    op: Any,
+    is_cfg_x64: bool = False,
+) -> Tuple[List[int], Dict[str, Any]]:
+    """Tier 3 structural resolution using IDA's CFG-aware ``ida_regfinder``."""
+    targets: List[int] = []
+    meta: Dict[str, Any] = {}
+    try:
+        import ida_regfinder
+        rvi = ida_regfinder.reg_value_info_t()
+        if is_cfg_x64:
+            # x64 Windows CFG passes the target address in RAX (reg 0)
+            ok = ida_compat.find_reg_value_info(rvi, ea, 0)
+        else:
+            ok = ida_compat.find_op_value_info(rvi, insn, op)
+        if not ok:
+            return targets, meta
+
+        seen = set()
+        num = ida_compat.rvi_get_num(rvi)
+        if num is not None and num not in seen:
+            seen.add(num)
+            targets.append(num)
+        elif hasattr(rvi, "__len__"):
+            try:
+                for i in range(len(rvi)):
+                    val = int(rvi[i].val)
+                    if val not in seen:
+                        seen.add(val)
+                        targets.append(val)
+            except Exception:
+                pass
+
+        if not targets:
+            if hasattr(rvi, "is_unkfunc") and rvi.is_unkfunc():
+                meta["source_type"] = "parameter"
+            elif hasattr(rvi, "is_unkinsn") and rvi.is_unkinsn():
+                def_ea = rvi.get_def_ea() if hasattr(rvi, "get_def_ea") else ida_idaapi.BADADDR
+                if def_ea != ida_idaapi.BADADDR:
+                    def_insn = ida_ua.insn_t()
+                    if ida_ua.decode_insn(def_insn, def_ea):
+                        if ida_idp.is_call_insn(def_insn) and def_insn.Op1.type in (ida_ua.o_near, ida_ua.o_far):
+                            meta["source_type"] = "call_result"
+                            meta["callee_address"] = int(def_insn.Op1.addr)
+                        elif def_insn.Op2.type == ida_ua.o_mem and def_insn.Op2.addr != ida_idaapi.BADADDR:
+                            meta["source_type"] = "global"
+                            meta["global_address"] = int(def_insn.Op2.addr)
+    except Exception:
+        pass
+    return targets, meta
+
+
+def analyze_indirect_calls(
+    ea,
+    target_addr,
+    import_addresses=None,
+    use_interprocedural: bool = True,
+    hexrays_facts: Optional[Dict[str, Any]] = None,
+    is_cfg_dispatch: bool = False,
+):
     """
-    Analyzes indirect calls and attempts to resolve their targets through data flow analysis.
-
-    Supports optional inter-procedural analysis when intra-procedural analysis
-    doesn't find sufficient targets.
-
-    :param ea: The instruction address making the call
-    :param target_addr: The target address being called (for indirect calls this might be BADADDR)
-    :param import_addresses: Set of import addresses for context
-    :return: Tuple of (is_indirect_call, resolved_targets, analysis_info)
+    Analyzes indirect calls using a 4-tier structural pipeline:
+      Tier 2: Hex-Rays microcode (m_call) and ctree (cot_call) facts
+      Tier 3: IDA's CFG-aware ida_regfinder (including x64 CFG rax) + dataflow
+      Tier 4: Inter-procedural resolution (honoring ``use_interprocedural``)
     """
     try:
-        # First check if this is an indirect call pattern
-        if not is_indirect_call_pattern(ea):
+        if not is_cfg_dispatch and not is_indirect_call_pattern(ea):
             return False, [], {}
 
-        # PHASE 1: Perform intra-procedural data flow analysis (fast, local)
-        analysis_info = perform_indirect_call_dataflow(ea)
-        if not analysis_info:
-            return False, [], {}
+        resolved_targets: List[int] = []
+        analysis_info: Dict[str, Any] = {
+            'call_type': 'cfg_dispatch' if is_cfg_dispatch else 'unknown',
+            'confidence': 0.0,
+            'method': 'none',
+            'structural_proven': False,
+            'potential_targets': [],
+        }
 
-        # Resolve the actual function targets using local analysis
-        resolved_targets = resolve_indirect_call_targets(analysis_info, import_addresses)
+        # Tier 2: Hex-Rays microcode & ctree resolution (highest fidelity)
+        if hexrays_facts:
+            seen = set()
+            mcall_tgts = hexrays_facts.get("mcall_by_ea", {}).get(ea)
+            if mcall_tgts:
+                for t in mcall_tgts:
+                    if t != ida_idaapi.BADADDR and t not in seen:
+                        seen.add(t)
+                        resolved_targets.append(int(t))
+                if resolved_targets:
+                    analysis_info['method'] = 'hexrays_mcall'
+                    analysis_info['confidence'] = 95.0
+                    analysis_info['structural_proven'] = True
+                    analysis_info['potential_targets'] = list(resolved_targets)
 
-        # PHASE 2: If inter-procedural analysis is available and we didn't find enough targets,
-        # try deeper analysis (slower, but broader)
+            ctree_tgts = hexrays_facts.get("ctree_targets_by_ea", {}).get(ea)
+            if ctree_tgts:
+                for t, method, conf in ctree_tgts:
+                    if t != ida_idaapi.BADADDR and t not in seen:
+                        seen.add(t)
+                        resolved_targets.append(int(t))
+                        if not analysis_info['structural_proven']:
+                            analysis_info['method'] = method
+                            analysis_info['confidence'] = max(analysis_info['confidence'], float(conf))
+                            analysis_info['structural_proven'] = True
+                analysis_info['potential_targets'] = list(resolved_targets)
+
+            unres = hexrays_facts.get("unresolved_sources", {}).get(ea)
+            if unres:
+                analysis_info.update(unres)
+                if unres.get("source_type") == "dispatch_table" and not resolved_targets:
+                    tbl_ea = unres.get("table_address", ida_idaapi.BADADDR)
+                    seg = _cached_getseg(tbl_ea) if tbl_ea != ida_idaapi.BADADDR else None
+                    if (
+                        seg
+                        and seg.type == ida_segment.SEG_DATA
+                        and (seg.perm & ida_segment.SEGPERM_READ)
+                        and not (seg.perm & (ida_segment.SEGPERM_WRITE | ida_segment.SEGPERM_EXEC))
+                    ):
+                        arr = analyze_function_pointer_array(tbl_ea, max_entries=constants.JUMP_TABLE_MAX_ENTRIES)
+                        if arr.get("targets"):
+                            resolved_targets.extend(arr["targets"])
+                            analysis_info['method'] = 'hexrays_dispatch_table'
+                            analysis_info['confidence'] = 85.0
+                            analysis_info['structural_proven'] = True
+
+        # Tier 3: IDA CFG-aware ida_regfinder (handles x64 CFG rax & call reg/mem/disp)
+        if not resolved_targets:
+            insn = ida_ua.insn_t()
+            if ida_ua.decode_insn(insn, ea):
+                cfg_x64 = is_cfg_dispatch and ida_compat.is_x86_family() and ida_ida.inf_is_64bit()
+                rf_targets, rf_meta = _resolve_via_regfinder(ea, insn, insn.Op1, is_cfg_x64=cfg_x64)
+                if rf_meta and 'source_type' not in analysis_info:
+                    analysis_info.update(rf_meta)
+                valid_rf = [
+                    t for t in rf_targets
+                    if (import_addresses and t in import_addresses) or is_valid_function_pointer(t)
+                ]
+                if valid_rf:
+                    resolved_targets = valid_rf
+                    analysis_info['method'] = 'ida_regfinder'
+                    analysis_info['confidence'] = 90.0
+                    analysis_info['structural_proven'] = True
+                    analysis_info['potential_targets'] = list(valid_rf)
+
+        # Fallback: intra-procedural operand dataflow (only when Tiers 2-3 found nothing)
+        if not resolved_targets and not is_cfg_dispatch:
+            df_info = perform_indirect_call_dataflow(ea)
+            if df_info:
+                df_targets = resolve_indirect_call_targets(df_info, import_addresses)
+                for k, v in df_info.items():
+                    if k not in analysis_info or analysis_info[k] in (None, '', 'unknown', 'none', 0.0, []):
+                        analysis_info[k] = v
+                if df_targets:
+                    resolved_targets = df_targets
+                    analysis_info['method'] = 'intra_dataflow'
+
+        # Tier 4: Inter-procedural analysis (strictly respects use_interprocedural)
         confidence = analysis_info.get('confidence', 0.0)
-        # Convert string confidence levels to numeric values for comparison
         if isinstance(confidence, str):
             confidence_map = {'low': 25.0, 'medium': 50.0, 'high': 75.0}
             confidence = confidence_map.get(confidence.lower(), 0.0)
 
-        if HAS_INTERPROCEDURAL and (not resolved_targets or confidence < 50.0):
+        if use_interprocedural and HAS_INTERPROCEDURAL and (not resolved_targets or confidence < 50.0):
             debug_print(f"TRACE - Attempting inter-procedural analysis for indirect call at 0x{ea:X}")
-
             try:
-                # Use inter-procedural analysis to find more targets
                 interprocedural_targets, interprocedural_confidence, interprocedural_info = \
                     resolve_indirect_call_interprocedural(
                         ea,
                         analysis_info,
                         max_depth=INTERPROCEDURAL_MAX_DEPTH
                     )
-
                 if interprocedural_targets:
-                    # Merge results - prefer inter-procedural if confidence is higher
                     if interprocedural_confidence > confidence:
-                        debug_print(f"TRACE - Inter-procedural analysis improved confidence: "
-                                  f"{confidence:.1f}% -> {interprocedural_confidence:.1f}%")
                         resolved_targets = interprocedural_targets
                         analysis_info['method'] = 'interprocedural'
                         analysis_info['confidence'] = interprocedural_confidence
                         analysis_info['interprocedural_info'] = interprocedural_info
                     else:
-                        # Combine targets from both analyses
-                        combined_targets = list(set(resolved_targets + interprocedural_targets))
-                        debug_print(f"TRACE - Combined intra+inter-procedural analysis: "
-                                  f"{len(resolved_targets)} + {len(interprocedural_targets)} = "
-                                  f"{len(combined_targets)} unique targets")
-                        resolved_targets = combined_targets
+                        resolved_targets = list(set(resolved_targets + interprocedural_targets))
                         analysis_info['method'] = 'combined'
                         analysis_info['interprocedural_info'] = interprocedural_info
-
             except Exception as e:
                 debug_print(f"WARNING - Inter-procedural analysis failed: {str(e)}")
-                # Fall back to intra-procedural results
-                pass
 
         return True, resolved_targets, analysis_info
 
@@ -480,13 +466,25 @@ def _compute_effective_address(insn: ida_ua.insn_t, op: ida_ua.op_t) -> Optional
 
 
 def _resolve_register_base_value(ea: int, reg: int, max_depth: Optional[int] = None) -> Optional[int]:
-    """Best-effort resolution of a register value to an address or immediate."""
+    """Resolve a register value to a data or code address via ida_regfinder + backward scan."""
+    try:
+        import ida_regfinder
+        rvi = ida_regfinder.reg_value_info_t()
+        if ida_compat.find_reg_value_info(rvi, ea, reg):
+            val = ida_compat.rvi_get_num(rvi)
+            if val is not None:
+                return val
+    except Exception:
+        pass
+
+    if not ida_compat.is_x86_family():
+        return None
+
     if max_depth is None:
         max_depth = constants.MAX_REGISTER_TRACKING_DEPTH
     current_ea = ea
     tracked_reg = reg
-    # Compute lower search bound: function start or a safe fallback
-    func = ida_funcs.get_func(ea)
+    func = ida_compat.get_func_info(ea)
     minea = func.start_ea if func else 0
 
     for _ in range(max_depth):
@@ -549,7 +547,7 @@ def track_register_loads(ea, target_reg, max_depth=None):
         tracked_regs = {target_reg}  # Track all registers that might hold our value
         transform_ops: List[Tuple[str, int]] = []
         # Compute lower search bound: function start or a safe fallback
-        func = ida_funcs.get_func(ea)
+        func = ida_compat.get_func_info(ea)
         minea = func.start_ea if func else 0
         
         while search_count < max_depth:
@@ -700,14 +698,13 @@ def analyze_memory_target(mem_addr: int) -> Dict[str, Any]:
             analysis_info['potential_targets'].append(target_addr)
             analysis_info['confidence'] = 'high'
             
-            # Try to determine what kind of memory location this is
+            # Structural segment classification via SegInfo.type & SegInfo.perm
             seg = _cached_getseg(mem_addr)
             if seg:
-                seg_name = ida_segment.get_segm_name(seg)
-                if '.data' in seg_name or '.rdata' in seg_name:
-                    analysis_info['memory_type'] = 'global_function_pointer'
-                elif '.idata' in seg_name:
+                if seg.type == ida_segment.SEG_XTRN:
                     analysis_info['memory_type'] = 'import_table'
+                elif seg.type == ida_segment.SEG_DATA and (seg.perm & ida_segment.SEGPERM_READ):
+                    analysis_info['memory_type'] = 'global_function_pointer'
                 else:
                     analysis_info['memory_type'] = 'static_data'
         else:
@@ -794,32 +791,25 @@ def track_displacement_loads(ea: int, base_reg: int, displacement: int) -> Dict[
             'confidence': 'low'
         }
         
-        # This is often a method call through an object or structure
-        # Try to determine what the base register points to
-        base_info = track_register_loads(ea, base_reg, max_depth=constants.MAX_REGISTER_TRACKING_DEPTH)
-        
-        if base_info['potential_targets']:
-            # The base register points to an object/structure
-            for base_target in base_info['potential_targets']:
-                # Calculate the actual call target
-                target_addr = base_target + displacement
-                
-                # Read the function pointer from the calculated address
-                ptr_size = 8 if ida_ida.inf_is_64bit() else 4
-                try:
-                    if ptr_size == 8:
-                        func_ptr = ida_bytes.get_qword(target_addr)
-                    else:
-                        func_ptr = ida_bytes.get_dword(target_addr)
-                        
-                    if is_valid_function_pointer(func_ptr):
-                        tracking_info['potential_targets'].append(func_ptr)
-                        tracking_info['confidence'] = 'medium'
-                        tracking_info['object_type'] = 'structure_with_function_pointers'
-                        
-                except Exception:
-                    # Memory read failed, might not be a valid structure
-                    pass
+        # Resolve the base register without requiring SEGPERM_EXEC (supports data/vtable bases)
+        base_candidates: List[int] = []
+        base_val = _resolve_register_base_value(ea, base_reg)
+        if base_val is not None and ida_bytes.is_mapped(base_val):
+            base_candidates.append(base_val)
+
+        for base_target in base_candidates:
+            target_addr = base_target + displacement
+            if not ida_bytes.is_mapped(target_addr):
+                continue
+            ptr_size = 8 if ida_ida.inf_is_64bit() else 4
+            try:
+                func_ptr = ida_bytes.get_qword(target_addr) if ptr_size == 8 else ida_bytes.get_dword(target_addr)
+                if is_valid_function_pointer(func_ptr):
+                    tracking_info['potential_targets'].append(func_ptr)
+                    tracking_info['confidence'] = 'high'
+                    tracking_info['object_type'] = 'structure_with_function_pointers'
+            except Exception:
+                pass
                     
         return tracking_info
         
@@ -924,7 +914,10 @@ def track_register_loads_across_blocks(ea: int, target_reg: int, func: Any, max_
         'confidence': 'low'
     }
     try:
-        fc = ida_gdl.FlowChart(func)
+        func_ea = func.start_ea if hasattr(func, 'start_ea') else int(func)
+        fc = ida_compat.make_flowchart(func_ea)
+        if fc is None:
+            return track_register_loads(ea, target_reg, max_depth=15)
         blk_of_ea = None
         for b in fc:
             if b.start_ea <= ea < b.end_ea:

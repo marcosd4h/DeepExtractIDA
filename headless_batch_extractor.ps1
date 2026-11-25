@@ -127,10 +127,46 @@ param(
     [int]$TimeoutHours = 6,
 
     [Parameter(HelpMessage = "Maximum recursion depth for loop analysis graph traversal (0 = extractor default)")]
+    [ValidateRange(0, [int]::MaxValue)]
     [int]$LoopAnalysisMaxDepth = 0,
 
     [Parameter(HelpMessage = "Maximum xrefs serialized per JSON xref field (0 = extractor default)")]
+    [ValidateRange(0, [int]::MaxValue)]
     [int]$MaxXrefs = 0,
+
+    [Parameter(HelpMessage = "Maximum thunk resolution depth (-1 = extractor default)")]
+    [ValidateRange(-1, 100)]
+    [int]$ThunkDepth = -1,
+
+    [Parameter(HelpMessage = "Minimum call validation confidence 10-100 (0 = extractor default)")]
+    [ValidateRange(0, 100)]
+    [double]$MinCallConf = 0,
+
+    [Parameter(HelpMessage = "Maximum retries for unchanged FAILED/stale files (default: 1; 0 disables retries)")]
+    [ValidateRange(0, 100)]
+    [int]$MaxFailedRetries = 1,
+
+    [Parameter(HelpMessage = "Stop batch after N consecutive failures (0 = disabled)")]
+    [ValidateRange(0, [int]::MaxValue)]
+    [int]$MaxConsecutiveFailures = 0,
+
+    [Parameter(HelpMessage = "Per-file symchk timeout in minutes (0 = disabled)")]
+    [ValidateRange(0, [int]::MaxValue)]
+    [int]$SymchkTimeoutMinutes = 0,
+
+    [Parameter(HelpMessage = "IDA 9.5+ OVERSIZED_FUNC_SIZE directive in bytes (0 = IDA default/disabled)")]
+    [ValidateRange(0, [int]::MaxValue)]
+    [int]$OversizedFuncSize = 0,
+
+    [Parameter(HelpMessage = "IDA 9.5+ JUMPTABLE_MAX_INSNS directive (0 = IDA default/disabled)")]
+    [ValidateRange(0, [int]::MaxValue)]
+    [int]$JumptableMaxInsns = 0,
+
+    [Parameter(HelpMessage = "Additional IDA CLI switches (reserved switches -o/-S/-L/-B/-c/-A are rejected)")]
+    [string[]]$IdaExtraArgs,
+
+    [Parameter(HelpMessage = "PE file extensions to scan (default: .exe, .sys, .dll)")]
+    [string[]]$Extensions = @('.exe', '.sys', '.dll'),
 
     # Display help
     [Parameter(ParameterSetName = 'Help', HelpMessage = "Display detailed help information")]
@@ -147,6 +183,9 @@ param(
     [Parameter(HelpMessage = "Skip PE metadata extraction")] [switch]$NoPeMetadata,
     [Parameter(HelpMessage = "Skip advanced PE analysis")] [switch]$NoAdvancedPe,
     [Parameter(HelpMessage = "Skip runtime information extraction")] [switch]$NoRuntimeInfo,
+    [Parameter(HelpMessage = "Skip single-pass Hex-Rays lvar/ctree/microcode harvesting")] [switch]$NoHexraysDetails,
+    [Parameter(HelpMessage = "Disable inter-procedural indirect call analysis")] [switch]$NoInterprocedural,
+    [Parameter(HelpMessage = "Delete per-run .i64 IDB files after extraction instead of keeping them in idb_cache")] [switch]$NoKeepIdb,
     [Parameter(HelpMessage = "Force re-analysis of previously analyzed files")] [switch]$ForceReanalyze,
     [Parameter(HelpMessage = "Skip C++ file generation from decompiled code")] [switch]$NoGenerateCpp,
     [Parameter(HelpMessage = "Enable assembly (.asm) file generation (disabled by default)")] [switch]$GenerateAsm,
@@ -347,90 +386,246 @@ if ($PSCmdlet.ParameterSetName -eq 'Directory') {
     }
 }
 
-# Auto-detect IDA Pro installation
-function Find-LatestIDA {
-    # Strategy 1: Check PATH environment variable first
-    $idaInPath = Get-Command -Name "idat.exe", "idat64.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($idaInPath) {
-        Write-Host "Found IDA in PATH: $($idaInPath.Source)" -ForegroundColor Gray
-        return $idaInPath.Source
-    }
-    
-    # Strategy 2: Check Windows Registry for IDA installation
-    $registryPaths = @(
-        "HKLM:\SOFTWARE\Hex-Rays\IDA",
-        "HKLM:\SOFTWARE\WOW6432Node\Hex-Rays\IDA",
-        "HKCU:\SOFTWARE\Hex-Rays\IDA"
+# Discover Python 3 (>= 3.8), supporting py -3 launcher when python.exe is not in PATH
+function Find-Python3 {
+    $candidates = @(
+        @{ Exe = "py.exe"; Prefix = @("-3") },
+        @{ Exe = "python.exe"; Prefix = @() },
+        @{ Exe = "python3.exe"; Prefix = @() }
     )
-    foreach ($regPath in $registryPaths) {
+    foreach ($cand in $candidates) {
+        $cmd = Get-Command -Name $cand.Exe -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd) { continue }
         try {
-            $regKey = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
-            if ($regKey -and $regKey.InstallDir) {
-                $idatPath = Join-Path $regKey.InstallDir "idat.exe"
-                $idat64Path = Join-Path $regKey.InstallDir "idat64.exe"
-                if (Test-Path $idatPath) {
-                    Write-Host "Found IDA via registry: $idatPath" -ForegroundColor Gray
-                    return $idatPath
-                }
-                if (Test-Path $idat64Path) {
-                    Write-Host "Found IDA via registry: $idat64Path" -ForegroundColor Gray
-                    return $idat64Path
+            $verArgs = @($cand.Prefix) + @("-c", "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
+            $verOut = & $cmd.Source @verArgs 2>$null
+            if ($LASTEXITCODE -eq 0 -and $verOut -match '^(\d+)\.(\d+)\.(\d+)') {
+                $ver = [version]"$($matches[1]).$($matches[2])"
+                if ($ver -ge [version]"3.8") {
+                    return @{
+                        Exe     = $cmd.Source
+                        Prefix  = $cand.Prefix
+                        Version = $verOut.Trim()
+                    }
                 }
             }
         }
         catch {
-            # Registry key doesn't exist or can't be read, continue
+            continue
         }
     }
-    
-    # Strategy 3: Search common installation directories
-    $searchPaths = @(
+    return $null
+}
+
+# Extract IDA Pro version from sibling ida.exe, python\ida_pro.py, or Uninstall registry
+# (idat.exe and ida.dll have empty FileVersionInfo on IDA 9.5)
+function Get-IdaInstallVersion {
+    param([Parameter(Mandatory = $true)][string]$IdatPath)
+
+    $idaDir = Split-Path -Path $IdatPath -Parent
+
+    # 1. Sibling ida.exe PE VersionInfo (e.g. "9.5.261026.365f1f33")
+    $idaGui = Join-Path $idaDir "ida.exe"
+    if (Test-Path -LiteralPath $idaGui -PathType Leaf) {
+        try {
+            $fv = (Get-Item -LiteralPath $idaGui).VersionInfo.FileVersion
+            if ($fv -and $fv -match '^(\d+\.\d+)') {
+                return [version]$matches[1]
+            }
+        }
+        catch { }
+    }
+
+    # 2. Sibling python\ida_pro.py docstring ("IDA SDK v9.5.")
+    $idaProPy = Join-Path $idaDir "python\ida_pro.py"
+    if (Test-Path -LiteralPath $idaProPy -PathType Leaf) {
+        try {
+            $m = Select-String -LiteralPath $idaProPy -Pattern 'IDA SDK v(\d+\.\d+)' | Select-Object -First 1
+            if ($m -and $m.Matches.Count -gt 0) {
+                return [version]$m.Matches[0].Groups[1].Value
+            }
+        }
+        catch { }
+    }
+
+    # 3. Uninstall registry entry matching InstallLocation
+    $normDir = $idaDir.TrimEnd('\').ToLowerInvariant()
+    foreach ($regPath in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )) {
+        try {
+            $entries = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue |
+                Where-Object { $_.InstallLocation -and $_.InstallLocation.TrimEnd('\').ToLowerInvariant() -eq $normDir }
+            foreach ($e in $entries) {
+                if ($e.DisplayVersion -and $e.DisplayVersion -match '^(\d+\.\d+)') {
+                    return [version]$matches[1]
+                }
+            }
+        }
+        catch { }
+    }
+
+    # 4. Directory name fallback (e.g. "IDA Professional 9.5")
+    $dirName = Split-Path -Path $idaDir -Leaf
+    if ($dirName -match '(\d+\.\d+)') {
+        return [version]$matches[1]
+    }
+    return $null
+}
+
+# Validate candidate IDA executable: must be idat.exe (not ida.exe), not IDA Home/Free, version >= 9.0
+function Test-IdaCandidate {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $leaf = (Split-Path -Path $Path -Leaf).ToLowerInvariant()
+    if ($leaf -ne "idat.exe") { return $null }
+    $idaDir = Split-Path -Path $Path -Parent
+    if ($idaDir -match '(?i)\bIDA\s+(Home|Free)\b') { return $null }
+
+    $ver = Get-IdaInstallVersion -IdatPath $Path
+    if ($ver -and $ver -lt [version]"9.0") { return $null }
+
+    return [PSCustomObject]@{
+        Path    = $Path
+        Version = if ($ver) { $ver } else { [version]"0.0" }
+    }
+}
+
+# Auto-detect IDA Pro 9.x installation (IDADIR -> Uninstall -> standard dirs -> PATH)
+function Find-LatestIDA {
+    $candidates = [System.Collections.Generic.List[object]]::new()
+    $seenPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    $addCandidateDir = {
+        param([string]$Dir)
+        if (-not $Dir -or -not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
+        $idat = Join-Path $Dir "idat.exe"
+        if (-not $seenPaths.Contains($idat)) {
+            $valid = Test-IdaCandidate -Path $idat
+            if ($valid) {
+                $null = $seenPaths.Add($idat)
+                $candidates.Add($valid)
+            }
+        }
+    }
+
+    # Strategy 1: IDADIR environment variable
+    if ($env:IDADIR) {
+        & $addCandidateDir $env:IDADIR
+    }
+
+    # Strategy 2: Windows Uninstall registry (where IDA 9.x writes InstallLocation & DisplayVersion)
+    foreach ($regPath in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )) {
+        try {
+            $entries = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.DisplayName -and
+                    $_.DisplayName -match '^IDA\b' -and
+                    $_.DisplayName -notmatch '(?i)\b(Home|Free)\b' -and
+                    $_.InstallLocation
+                }
+            foreach ($e in $entries) {
+                & $addCandidateDir $e.InstallLocation
+            }
+        }
+        catch { }
+    }
+
+    # Strategy 3: Standard installation directories
+    $localPrograms = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Programs\IDA*" } else { $null }
+    $searchPatterns = @(
         "C:\Program Files\IDA Professional 9.*",
         "C:\Program Files\IDA Pro 9.*",
         "C:\Program Files (x86)\IDA Professional 9.*",
         "C:\Program Files (x86)\IDA Pro 9.*",
-        # Additional common locations
         "D:\Program Files\IDA Professional 9.*",
         "D:\Program Files\IDA Pro 9.*",
         "C:\Tools\IDA*",
         "D:\Tools\IDA*"
     )
-    
-    $idaInstallations = @()
-    foreach ($pattern in $searchPaths) {
-        $found = Get-Item -Path $pattern -ErrorAction SilentlyContinue
-        if ($found) {
-            $idaInstallations += $found
+    if ($localPrograms) { $searchPatterns += $localPrograms }
+
+    foreach ($pattern in $searchPatterns) {
+        foreach ($dirItem in (Get-Item -Path $pattern -ErrorAction SilentlyContinue)) {
+            if ($dirItem.PSIsContainer) {
+                & $addCandidateDir $dirItem.FullName
+            }
         }
     }
-    
-    if ($idaInstallations.Count -eq 0) {
+
+    # Strategy 4: PATH fallback (validated for idat.exe and version >= 9.0)
+    foreach ($cmd in (Get-Command -Name "idat.exe" -All -ErrorAction SilentlyContinue)) {
+        if ($cmd.Source -and -not $seenPaths.Contains($cmd.Source)) {
+            $valid = Test-IdaCandidate -Path $cmd.Source
+            if ($valid) {
+                $null = $seenPaths.Add($cmd.Source)
+                $candidates.Add($valid)
+            }
+        }
+    }
+
+    if ($candidates.Count -eq 0) {
         return $null
     }
-    
-    # Sort by version number (extract numeric version from folder name) and get the latest
-    $latestIDA = $idaInstallations | Sort-Object {
-        # Extract version number like "9.1" or "9.2" from the path
-        if ($_.Name -match '(\d+\.\d+)') {
-            [version]$matches[1]
+
+    $best = $candidates | Sort-Object -Property Version -Descending | Select-Object -First 1
+    return $best.Path
+}
+
+# Warn-only EULA check (non-blocking: floating/machine-wide licenses may not set HKCU)
+function Test-IdaEulaWarning {
+    param([version]$IdaVersion)
+    if (-not $IdaVersion -or $IdaVersion.Major -lt 9) { return }
+    $eulaValName = "EULA $($IdaVersion.Major)$($IdaVersion.Minor)"
+    try {
+        $reg = Get-ItemProperty -Path "HKCU:\Software\Hex-Rays\IDA" -Name $eulaValName -ErrorAction SilentlyContinue
+        if (-not $reg -or $reg.$eulaValName -ne 1) {
+            Write-Warning "Registry value HKCU:\Software\Hex-Rays\IDA\$eulaValName is not set to 1. If idat exits immediately with an EULA prompt, accept the EULA once (e.g. 'hcli ida accept-eula' or launch ida.exe)."
+        }
+    }
+    catch { }
+}
+
+# Validate -IdaExtraArgs against reserved switches that would override DeepExtract's -o/-S/-L/-B/-c/-A
+function Assert-ValidIdaExtraArgs {
+    param([string[]]$ExtraArgs)
+    if (-not $ExtraArgs) { return }
+    foreach ($tok in $ExtraArgs) {
+        if ([string]::IsNullOrWhiteSpace($tok)) { continue }
+        # Split whitespace-separated tokens inside a single string so "-s -oC:\evil.i64" cannot bypass validation
+        foreach ($sub in ($tok.Trim() -split '\s+')) {
+            if ([string]::IsNullOrWhiteSpace($sub)) { continue }
+            # Case-sensitive match: reject reserved -o/-S/-L/-B/-c/-A while allowing -O/-d/-D/-P/-p/-t/-T/-s
+            if ($sub -cmatch '^-(o|S|L|B|c|A)(?:$|\s|["'']|.+)') {
+                throw "Reserved IDA switch '$sub' is not allowed in -IdaExtraArgs (conflicts with DeepExtract's -o/-S/-L/-B/-c/-A arguments)."
+            }
+        }
+    }
+}
+
+# Format raw unescaped CLI tokens for IDA's -S"..." script argument
+function Format-IdaScriptArg {
+    param(
+        [Parameter(Mandatory = $true)][string]$MainPyPath,
+        [Parameter(Mandatory = $true)][string[]]$Tokens
+    )
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $parts.Add('\"' + $MainPyPath + '\"')
+    foreach ($tok in $Tokens) {
+        if ($tok -match '[\s"\\]' -or $tok -match '^[A-Za-z]:\\') {
+            $escaped = $tok.TrimEnd('\')
+            $parts.Add('\"' + $escaped + '\"')
         }
         else {
-            [version]"0.0"
+            $parts.Add($tok)
         }
-    } -Descending | Select-Object -First 1
-    
-    $idatPath = Join-Path $latestIDA.FullName "idat.exe"
-    if (Test-Path $idatPath) {
-        return $idatPath
     }
-    
-    # Fallback to idat64.exe if idat.exe not found
-    $idat64Path = Join-Path $latestIDA.FullName "idat64.exe"
-    if (Test-Path $idat64Path) {
-        return $idat64Path
-    }
-    
-    return $null
+    return ($parts -join ' ')
 }
 
 # Auto-detect symchk.exe from Windows SDK Debugging Tools
@@ -461,7 +656,7 @@ function Find-Symchk {
     return $null
 }
 
-# Set _NT_SYMBOL_PATH environment variable (user-level, no admin required)
+# Set _NT_SYMBOL_PATH for the current process only (never mutates persistent User environment)
 function Set-SymbolPath {
     param(
         [Parameter(Mandatory = $true)]
@@ -469,29 +664,10 @@ function Set-SymbolPath {
         [Parameter(Mandatory = $true)]
         [string]$SymbolServerUrl
     )
-    
+
     $symbolPathValue = "srv*$SymbolStorePath*$SymbolServerUrl"
-    
-    # Check if already set to the same value
-    $currentValue = [System.Environment]::GetEnvironmentVariable('_NT_SYMBOL_PATH', 'User')
-    if ($currentValue -eq $symbolPathValue) {
-        Write-Host "_NT_SYMBOL_PATH already set (user-level): $symbolPathValue" -ForegroundColor Gray
-    }
-    else {
-        # Set persistent user-level environment variable (no admin required)
-        try {
-            [System.Environment]::SetEnvironmentVariable('_NT_SYMBOL_PATH', $symbolPathValue, 'User')
-            Write-Host "Set _NT_SYMBOL_PATH (user-level): $symbolPathValue" -ForegroundColor Green
-        }
-        catch {
-            Write-Warning "Could not set persistent _NT_SYMBOL_PATH: $($_.Exception.Message)"
-            Write-Warning "The variable will only be set for the current session."
-        }
-    }
-    
-    # Always set in current process so IDA picks it up immediately
     $env:_NT_SYMBOL_PATH = $symbolPathValue
-    Write-Host "_NT_SYMBOL_PATH set for current process." -ForegroundColor Gray
+    Write-Host "_NT_SYMBOL_PATH set for current process: $symbolPathValue" -ForegroundColor Gray
 }
 
 # Download symbols for a list of files using symchk.exe
@@ -555,19 +731,29 @@ function Start-SymbolDownload {
             # Check for completed processes
             $stillRunning = [System.Collections.Generic.List[hashtable]]::new()
             foreach ($entry in $activeProcesses) {
-                if ($entry.Process.HasExited) {
-                    $exitCode = $entry.Process.ExitCode
-                    
+                $symTimedOut = $false
+                if (-not $entry.Process.HasExited -and $SymchkTimeoutMinutes -gt 0 -and $entry.StartTime) {
+                    if (((Get-Date) - $entry.StartTime).TotalMinutes -ge $SymchkTimeoutMinutes) {
+                        $symTimedOut = $true
+                        Write-Warning "  symchk timed out after $SymchkTimeoutMinutes min for $($entry.FileName); terminating..."
+                        try { $entry.Process.Kill() } catch { }
+                        try { $null = $entry.Process.WaitForExit(3000) } catch { }
+                    }
+                }
+                if ($entry.Process.HasExited -or $symTimedOut) {
+                    $exitCode = if ($symTimedOut) { -999 } else { $entry.Process.ExitCode }
+                    $script:ActiveSymchkProcesses.Remove($entry.Process) | Out-Null
+
                     # .Result blocks until ReadToEndAsync fully drains the closed stream — guaranteed complete
-                    $stdoutContent = $entry.StdoutTask.Result
-                    $stderrContent = $entry.StderrTask.Result
+                    try { $stdoutContent = $entry.StdoutTask.Result } catch { $stdoutContent = "" }
+                    try { $stderrContent = $entry.StderrTask.Result } catch { $stderrContent = "" }
                     try { $stdoutContent | Out-File -FilePath $entry.LogFile -Encoding UTF8 -Force } catch { }
                     if (-not [string]::IsNullOrWhiteSpace($stderrContent)) {
                         try { $stderrContent | Out-File -FilePath "$($entry.LogFile).err" -Encoding UTF8 -Force } catch { }
                     }
-                    
+
                     try { $entry.Process.Dispose() } catch { }
-                    
+
                     if ($exitCode -eq 0) {
                         $succeeded++
                     }
@@ -608,6 +794,7 @@ function Start-SymbolDownload {
             $proc.StartInfo = $psi
             
             $proc.Start() | Out-Null
+            $script:ActiveSymchkProcesses.Add($proc)
             # ReadToEndAsync runs on the .NET ThreadPool — no shared PS event runspace,
             # no race condition. .Result on harvest blocks until the stream is fully closed.
             $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
@@ -620,6 +807,7 @@ function Start-SymbolDownload {
                     LogFile    = $logFile
                     StdoutTask = $stdoutTask
                     StderrTask = $stderrTask
+                    StartTime  = Get-Date
                 })
             $totalStarted++
             
@@ -639,14 +827,26 @@ function Start-SymbolDownload {
     }
     
     foreach ($entry in $activeProcesses) {
+        $timedOutSym = $false
         try {
-            $entry.Process.WaitForExit()
+            if ($SymchkTimeoutMinutes -gt 0) {
+                if (-not $entry.Process.WaitForExit($SymchkTimeoutMinutes * 60 * 1000)) {
+                    $timedOutSym = $true
+                    Write-Warning "  symchk timed out after $SymchkTimeoutMinutes min for $($entry.FileName); terminating..."
+                    try { $entry.Process.Kill() } catch { }
+                    try { $null = $entry.Process.WaitForExit(3000) } catch { }
+                }
+            }
+            else {
+                $entry.Process.WaitForExit()
+            }
         }
         catch {
             Write-Warning "Error waiting for symchk process: $($_.Exception.Message)"
         }
-        
-        $exitCode = $entry.Process.ExitCode
+        $script:ActiveSymchkProcesses.Remove($entry.Process) | Out-Null
+
+        $exitCode = if ($timedOutSym) { -999 } else { $entry.Process.ExitCode }
         
         # .Result blocks until ReadToEndAsync fully drains the closed stream — guaranteed complete
         $stdoutContent = $entry.StdoutTask.Result
@@ -684,33 +884,44 @@ function Start-SymbolDownload {
 
 # Determine IDA path: use provided path or auto-detect
 if ($IdaPath) {
-    # User provided explicit path
+    $leafName = (Split-Path -Path $IdaPath -Leaf).ToLowerInvariant()
+    if ($leafName -ne "idat.exe") {
+        Write-Error "Specified -IdaPath must point to 'idat.exe' (got '$leafName'). Launching GUI 'ida.exe' in headless mode can hang."
+        exit $script:EXIT_VALIDATION_ERROR
+    }
     $IDA_PATH = $IdaPath
     Write-Host "Using specified IDA Pro: $IDA_PATH" -ForegroundColor Green
 }
 else {
-    # Auto-detect IDA installation
     $IDA_PATH = Find-LatestIDA
     if (-not $IDA_PATH) {
-        Write-Error "Could not auto-detect IDA Pro installation."
-        Write-Error "IDA Pro was not found via:"
-        Write-Error "  - PATH environment variable (idat.exe, idat64.exe)"
-        Write-Error "  - Windows Registry (HKLM/HKCU\SOFTWARE\Hex-Rays\IDA)"
-        Write-Error "  - Standard installation directories:"
-        Write-Error "    - C:\Program Files\IDA Professional 9.*"
-        Write-Error "    - C:\Program Files\IDA Pro 9.*"
-        Write-Error "    - C:\Tools\IDA*"
-        Write-Error ""
-        Write-Error "Please either:"
-        Write-Error "  1. Add IDA Pro to your PATH environment variable, or"
-        Write-Error "  2. Install IDA Pro 9.x to a standard location, or"
-        Write-Error "  3. Specify the path manually with -IdaPath parameter"
-        Write-Error ""
-        Write-Error "Example: .\headless_batch_extractor.ps1 -ExtractDir 'C:\path' -StorageDir 'C:\output' -IdaPath 'D:\Custom\IDA\idat64.exe'"
+        Write-Error "Could not auto-detect IDA Pro 9.x installation (idat.exe)."
+        Write-Error "Searched: IDADIR, Windows Uninstall registry, standard Program Files / Tools directories, and PATH."
+        Write-Error "Example: .\headless_batch_extractor.ps1 -ExtractDir 'C:\path' -StorageDir 'C:\output' -IdaPath 'C:\Program Files\IDA Professional 9.5\idat.exe'"
         exit $script:EXIT_IDA_NOT_FOUND
     }
-    
     Write-Host "Auto-detected IDA Pro: $IDA_PATH" -ForegroundColor Green
+}
+
+$script:IDA_VERSION = Get-IdaInstallVersion -IdatPath $IDA_PATH
+if ($script:IDA_VERSION) {
+    Write-Host "Detected IDA Pro version: $($script:IDA_VERSION)" -ForegroundColor Green
+    if ($script:IDA_VERSION -lt [version]"9.0") {
+        Write-Error "IDA Pro 9.0 or newer is required (detected $($script:IDA_VERSION) at '$IDA_PATH')."
+        exit $script:EXIT_VALIDATION_ERROR
+    }
+    Test-IdaEulaWarning -IdaVersion $script:IDA_VERSION
+}
+else {
+    Write-Warning "Could not determine IDA Pro version from sibling ida.exe/ida_pro.py/Uninstall registry; 9.5-specific -d options will remain disabled."
+}
+
+try {
+    Assert-ValidIdaExtraArgs -ExtraArgs $IdaExtraArgs
+}
+catch {
+    Write-Error $_.Exception.Message
+    exit $script:EXIT_VALIDATION_ERROR
 }
 
 function Confirm-DirectoryExists {
@@ -747,19 +958,23 @@ function Get-CandidateFilesFromDirectory {
     Write-Host "Searching for files in: $ExtractDir"
     Write-Host "Recursive search: $($Recursive.IsPresent)"
 
-    # List all .exe, .sys, and .dll files in the extract directory
+    $allowedExts = @($Extensions | ForEach-Object {
+        $ext = $_.Trim().ToLowerInvariant()
+        if ($ext -and -not $ext.StartsWith('.')) { ".$ext" } else { $ext }
+    } | Where-Object { $_ })
+
     $searchParams = @{
-        Path = $ExtractDir
-        File = $true
+        LiteralPath = $ExtractDir
+        File        = $true
     }
     if ($Recursive) {
         $searchParams['Recurse'] = $true
     }
 
-    $allFiles = Get-ChildItem @searchParams -ErrorAction SilentlyContinue | 
-    Where-Object { $_.Extension.ToLower() -in '.exe', '.sys', '.dll' }
+    $allFiles = @(Get-ChildItem @searchParams -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension.ToLowerInvariant() -in $allowedExts })
 
-    Write-Host "Found $($allFiles.Count) total files matching extension criteria"
+    Write-Host "Found $($allFiles.Count) total files matching extension criteria ($($allowedExts -join ', '))"
     return $allFiles
 }
 
@@ -770,16 +985,21 @@ function Get-CandidateFilesFromFileList {
         [string]$filePath
     )
 
+    $allowedExts = @($Extensions | ForEach-Object {
+        $ext = $_.Trim().ToLowerInvariant()
+        if ($ext -and -not $ext.StartsWith('.')) { ".$ext" } else { $ext }
+    } | Where-Object { $_ })
+
     Write-Host "Reading file list from: $filePath"
-    $filePaths = Get-Content -Path $filePath
+    $filePaths = Get-Content -LiteralPath $filePath -Encoding UTF8
     $candidateFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
     
     foreach ($path in $filePaths) {
         if ([string]::IsNullOrWhiteSpace($path)) {
             continue
         }
-        $fileInfo = Get-Item -Path $path.Trim() -ErrorAction SilentlyContinue
-        if ($fileInfo -and $fileInfo.Exists -and ($fileInfo.Extension.ToLower() -in '.exe', '.sys', '.dll')) {
+        $fileInfo = Get-Item -LiteralPath $path.Trim() -ErrorAction SilentlyContinue
+        if ($fileInfo -and $fileInfo.Exists -and ($fileInfo.Extension.ToLowerInvariant() -in $allowedExts)) {
             $candidateFiles.Add($fileInfo)
         }
         else {
@@ -799,17 +1019,20 @@ function Get-CandidateFilesFromPid {
     )
 
     Write-Host "Enumerating modules from process ID: $ProcessId"
-    
+    $allowedExts = @($Extensions | ForEach-Object {
+        $ext = $_.Trim().ToLowerInvariant()
+        if ($ext -and -not $ext.StartsWith('.')) { ".$ext" } else { $ext }
+    } | Where-Object { $_ })
+
     try {
         $process = Get-Process -Id $ProcessId -ErrorAction Stop
         Write-Host "Target process: $($process.ProcessName) (PID: $ProcessId)"
-        
-        # Get all loaded modules
-        $modules = $process.Modules | Where-Object { 
-            $_.FileName -match '\.(exe|dll|sys)$' -and 
-            $_.FileName -notmatch '\\Windows\\Installer\\' # Skip temp installer files
-        }
-        
+
+        $modules = @($process.Modules | Where-Object {
+            $ext = [System.IO.Path]::GetExtension($_.FileName).ToLowerInvariant()
+            ($ext -in $allowedExts) -and ($_.FileName -notmatch '\\Windows\\Installer\\')
+        })
+
         if ($modules.Count -eq 0) {
             Write-Warning "No PE modules found for process $ProcessId"
             return @{
@@ -818,24 +1041,20 @@ function Get-CandidateFilesFromPid {
                 ProcessId   = $ProcessId
             }
         }
-        
+
         Write-Host "Found $($modules.Count) modules loaded by process"
-        
-        # Convert modules to FileInfo objects
         $candidateFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
         foreach ($module in $modules) {
             try {
-                $fileInfo = Get-Item -Path $module.FileName -ErrorAction Stop
+                $fileInfo = Get-Item -LiteralPath $module.FileName -ErrorAction Stop
                 $candidateFiles.Add($fileInfo)
             }
             catch {
                 Write-Warning "Cannot access module file: $($module.FileName)"
             }
         }
-        
+
         Write-Host "Ready to analyze $($candidateFiles.Count) modules"
-        
-        # Return structured result instead of using script-scoped side effects
         return @{
             Files       = [array]$candidateFiles
             ProcessName = $process.ProcessName
@@ -843,12 +1062,17 @@ function Get-CandidateFilesFromPid {
         }
     }
     catch {
-        Write-Error "Failed to enumerate modules from process $ProcessId : $($_.Exception.Message)"
-        exit $script:EXIT_PERMISSION_ERROR
+        Write-Warning "Failed to enumerate modules from process $ProcessId : $($_.Exception.Message)"
+        return @{
+            Files       = @()
+            ProcessName = "PID_$ProcessId"
+            ProcessId   = $ProcessId
+        }
     }
 }
 
-# Function selects files that have not been analyzed yet from the candidate list
+# Pre-filter candidate files against extracted_dbs\analyzed_files.db using the shared Python parser/engine.
+# Returns @{ Files = FileInfo[]; ExistingDbMap = hashtable(fullPath -> existing_db_path) }.
 function Select-UnprocessedFiles {
     param(
         [Parameter(Mandatory = $true)]
@@ -856,92 +1080,98 @@ function Select-UnprocessedFiles {
         [Parameter(Mandatory = $true)]
         [string]$StorageDir,
         [Parameter(Mandatory = $true)]
-        [hashtable]$analysisFlags
+        [string[]]$scriptTokens,
+        [Parameter(Mandatory = $true)]
+        [double]$staleLockHours,
+        [Parameter(Mandatory = $true)]
+        [int]$maxFailedRetries
     )
-    
+
     if ($candidateFiles.Count -eq 0) {
         Write-Warning "No candidate files provided for processing!"
-        return @()
-    }
-    
-    # If forcing reanalysis, skip the check and return all candidates.
-    if ($analysisFlags.force_reanalyze) {
-        Write-Host "Forcing re-analysis for all $($candidateFiles.Count) candidate files."
-        return $candidateFiles
+        return @{ Files = @(); ExistingDbMap = @{} }
     }
 
-    $commonDbPath = Join-Path $StorageDir "analyzed_files.db"
-    
-    # Early check: If the database doesn't exist, all files need analysis
-    # This avoids unnecessary processing and the "analyzing xx files" message
-    try {
-        if (-not (Test-Path $commonDbPath -PathType Leaf)) {
-            Write-Host "No previous analysis database found at '$commonDbPath'. All $($candidateFiles.Count) candidate files will be analyzed."
-            return $candidateFiles
-        }
+    $extractedDbsDir = Join-Path $StorageDir "extracted_dbs"
+    $commonDbPath = Join-Path $extractedDbsDir "analyzed_files.db"
+
+    if (-not (Test-Path -LiteralPath $commonDbPath -PathType Leaf)) {
+        Write-Host "No previous analysis database found at '$commonDbPath'. All $($candidateFiles.Count) candidate files will be analyzed."
+        return @{ Files = $candidateFiles; ExistingDbMap = @{} }
     }
-    catch {
-        Write-Warning "Error checking for analysis database at '$commonDbPath': $($_.Exception.Message)"
-        Write-Host "Proceeding with analysis of all $($candidateFiles.Count) candidate files."
-        return $candidateFiles
-    }
+
     $checkerScriptPath = Join-Path $PSScriptRoot "deep_extract\utils\check_analyzed_files.py"
+    $tmpId = [guid]::NewGuid().ToString("N")
+    $pathsFile = Join-Path ([System.IO.Path]::GetTempPath()) "deepextract_paths_${tmpId}.txt"
+    $cliArgsFile = Join-Path ([System.IO.Path]::GetTempPath()) "deepextract_args_${tmpId}.json"
+    $outputJsonFile = Join-Path ([System.IO.Path]::GetTempPath()) "deepextract_out_${tmpId}.json"
 
-    # Convert flags to Base64-encoded JSON for command line
-    $flagsJson = $analysisFlags | ConvertTo-Json -Compress
-    $flagsJsonBytes = [System.Text.Encoding]::UTF8.GetBytes($flagsJson)
-    $flagsJsonBase64 = [System.Convert]::ToBase64String($flagsJsonBytes)
-
-    # Get the full paths of all candidate files and join them with newlines
-    $candidatePaths = $candidateFiles.FullName -join [Environment]::NewLine
-
-    Write-Host "Calling batch checker for $($candidateFiles.Count) files..."
-    
-    # Use & operator to capture output directly without Start-Process redirection conflicts
-    $pythonCommand = "python.exe"
-    $pythonArgs = @($checkerScriptPath, $commonDbPath, $flagsJsonBase64)
-    
     try {
-        $result = $candidatePaths | & $pythonCommand @pythonArgs 2>&1
-        
-        # Separate stdout and stderr from the combined result
-        $stdOut = ""
-        $stdErr = ""
-        
-        foreach ($line in $result) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllLines($pathsFile, [string[]]@($candidateFiles | ForEach-Object { $_.FullName }), $utf8NoBom)
+        $tokensJson = ConvertTo-Json -InputObject @($scriptTokens) -Compress
+        [System.IO.File]::WriteAllText($cliArgsFile, $tokensJson, $utf8NoBom)
+
+        Write-Host "Calling batch checker for $($candidateFiles.Count) file(s) against '$commonDbPath'..."
+        $pyArgs = @($script:PythonPrefixArgs) + @(
+            $checkerScriptPath,
+            "--db", $commonDbPath,
+            "--paths-file", $pathsFile,
+            "--cli-args-json", $cliArgsFile,
+            "--output-json", $outputJsonFile,
+            "--stale-lock-hours", ([string]$staleLockHours),
+            "--max-failed-retries", ([string]$maxFailedRetries)
+        )
+
+        $stderrLines = [System.Collections.Generic.List[string]]::new()
+        $rawOut = & $script:PythonExe @pyArgs 2>&1
+        $checkerExitCode = $LASTEXITCODE
+        foreach ($line in $rawOut) {
             if ($line -is [System.Management.Automation.ErrorRecord]) {
-                $stdErr += $line.ToString() + [Environment]::NewLine
-            }
-            else {
-                $stdOut += $line.ToString() + [Environment]::NewLine
+                $stderrLines.Add($line.ToString())
             }
         }
-        
-        if (-not [string]::IsNullOrWhiteSpace($stdErr)) {
-            Write-Warning "The following messages were reported by the Python checker script:"
-            Write-Warning $stdErr.Trim()
+        if ($stderrLines.Count -gt 0) {
+            Write-Host ($stderrLines -join [Environment]::NewLine) -ForegroundColor Gray
+        }
+        if ($checkerExitCode -ne 0) {
+            throw "check_analyzed_files.py exited with code $checkerExitCode"
+        }
+        if (-not (Test-Path -LiteralPath $outputJsonFile -PathType Leaf)) {
+            throw "check_analyzed_files.py did not produce output file '$outputJsonFile'"
         }
 
-        $filesToProcessPaths = $stdOut -split '[\r\n]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        $parsedOut = Get-Content -LiteralPath $outputJsonFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $queuedItems = @($parsedOut.queued)
     }
     catch {
         Write-Error "Failed to run Python checker script: $($_.Exception.Message)"
-        Write-Error "Ensure Python is installed and accessible in PATH."
-        Write-Error "Cannot safely determine which files need analysis - aborting to prevent re-analyzing already processed files."
-        Write-Error "If you want to force re-analysis of all files, use the -ForceReanalyze parameter."
+        Write-Error "Cannot safely determine which files need analysis - aborting."
         exit $script:EXIT_PYTHON_ERROR
+    }
+    finally {
+        foreach ($tf in @($pathsFile, $cliArgsFile, $outputJsonFile)) {
+            if (Test-Path -LiteralPath $tf) {
+                Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 
     $filesToProcess = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    $existingDbMap = @{}
     $skippedCount = 0
-    foreach ($path in $filesToProcessPaths) {
+    foreach ($item in $queuedItems) {
+        $p = [string]$item.file_path
+        if ([string]::IsNullOrWhiteSpace($p)) { continue }
         try {
-            $fileInfo = Get-Item -Path $path -ErrorAction Stop
-            $filesToProcess.Add($fileInfo)
+            $fi = Get-Item -LiteralPath $p -ErrorAction Stop
+            $filesToProcess.Add($fi)
+            if ($item.existing_db_path) {
+                $existingDbMap[$fi.FullName] = [string]$item.existing_db_path
+            }
         }
         catch {
-            # File may have been deleted between Python check and now, or is inaccessible
-            Write-Warning "Cannot access file '$path': $($_.Exception.Message)"
+            Write-Warning "Cannot access file '$p': $($_.Exception.Message)"
             $skippedCount++
         }
     }
@@ -949,8 +1179,11 @@ function Select-UnprocessedFiles {
     if ($skippedCount -gt 0) {
         Write-Warning "Skipped $skippedCount file(s) that became inaccessible during processing."
     }
-    Write-Host "Found $($filesToProcess.Count) files requiring analysis after filtering."
-    return [array]$filesToProcess
+    Write-Host "Found $($filesToProcess.Count) file(s) requiring analysis after filtering."
+    return @{
+        Files         = [array]$filesToProcess
+        ExistingDbMap = $existingDbMap
+    }
 }
 
 function Confirm-RequiredPaths {
@@ -1003,35 +1236,57 @@ function Start-ExecutionTranscript {
 }
 
 $script:ActiveIdaProcesses = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$script:ActiveSymchkProcesses = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$script:ActiveJobMeta = @{}
+$script:ActiveCommonDbPath = ""
 
-# Cleanup function to terminate all active IDA processes
+# Cleanup function to terminate all active IDA and symchk processes and release owned locks
 function Stop-AllIdaProcesses {
     param(
         [string]$reason = "Script termination"
     )
-    
-    if ($script:ActiveIdaProcesses.Count -eq 0) {
+
+    if ($script:ActiveIdaProcesses.Count -eq 0 -and $script:ActiveSymchkProcesses.Count -eq 0) {
         return
     }
-    
+
     Write-Warning "Cleanup triggered: $reason"
-    Write-Warning "Terminating $($script:ActiveIdaProcesses.Count) active IDA process(es)..."
-    
-    foreach ($process in $script:ActiveIdaProcesses) {
-        try {
-            if (-not $process.HasExited) {
-                Write-Warning "  Stopping PID $($process.Id)..."
-                $process.Kill()
-                $null = $process.WaitForExit($script:PROCESS_CLEANUP_WAIT_MS)
+    if ($script:ActiveIdaProcesses.Count -gt 0) {
+        Write-Warning "Terminating $($script:ActiveIdaProcesses.Count) active IDA process(es)..."
+        foreach ($process in $script:ActiveIdaProcesses) {
+            try {
+                if (-not $process.HasExited) {
+                    Write-Warning "  Stopping PID $($process.Id)..."
+                    $process.Kill()
+                    $null = $process.WaitForExit($script:PROCESS_CLEANUP_WAIT_MS)
+                }
             }
+            catch {
+                Write-Warning "  Could not stop PID $($process.Id): $($_.Exception.Message)"
+            }
+            try {
+                $jk = $process.JobKey
+                if ($jk -and $script:ActiveJobMeta.ContainsKey($jk)) {
+                    $meta = $script:ActiveJobMeta[$jk]
+                    Invoke-MarkAnalysisFailed -CommonDbPath $script:ActiveCommonDbPath -FilePath $meta.FileName -RunId $meta.RunId
+                    Remove-RunTempIdbFiles -TempIdbPath $meta.TempIdbPath
+                }
+            }
+            catch { }
         }
-        catch {
-            # Process may have already exited
-            Write-Warning "  Could not stop PID $($process.Id): $($_.Exception.Message)"
-        }
+        $script:ActiveIdaProcesses.Clear()
     }
-    
-    $script:ActiveIdaProcesses.Clear()
+
+    if ($script:ActiveSymchkProcesses.Count -gt 0) {
+        Write-Warning "Terminating $($script:ActiveSymchkProcesses.Count) active symchk process(es)..."
+        foreach ($sp in $script:ActiveSymchkProcesses) {
+            try {
+                if (-not $sp.HasExited) { $sp.Kill() }
+            }
+            catch { }
+        }
+        $script:ActiveSymchkProcesses.Clear()
+    }
     Write-Warning "Cleanup completed."
 }
 
@@ -1048,29 +1303,123 @@ trap {
     break
 }
 
+# Helper: Mark an ANALYZING row FAILED iff this job's run_id owns the lock
+function Invoke-MarkAnalysisFailed {
+    param(
+        [string]$CommonDbPath,
+        [string]$FilePath,
+        [string]$RunId
+    )
+    if (-not $CommonDbPath -or -not $RunId -or -not (Test-Path -LiteralPath $CommonDbPath -PathType Leaf)) { return }
+    $checker = Join-Path $PSScriptRoot "deep_extract\utils\check_analyzed_files.py"
+    try {
+        $pyArgs = @($script:PythonPrefixArgs) + @($checker, "--mark-failed", "--db", $CommonDbPath, "--file-path", $FilePath, "--run-id", $RunId)
+        $null = & $script:PythonExe @pyArgs 2>$null
+    }
+    catch { }
+}
+
+# Helper: Check whether this run_id owns the COMPLETE row before promoting its temp IDB
+function Test-RunOwnedComplete {
+    param(
+        [string]$CommonDbPath,
+        [string]$FilePath,
+        [string]$RunId
+    )
+    if (-not $CommonDbPath -or -not $RunId -or -not (Test-Path -LiteralPath $CommonDbPath -PathType Leaf)) { return $false }
+    $checker = Join-Path $PSScriptRoot "deep_extract\utils\check_analyzed_files.py"
+    try {
+        $pyArgs = @($script:PythonPrefixArgs) + @($checker, "--check-ownership", "--db", $CommonDbPath, "--file-path", $FilePath, "--run-id", $RunId)
+        $out = & $script:PythonExe @pyArgs 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            $parsed = ($out -join "") | ConvertFrom-Json
+            return [bool]$parsed.owned_complete
+        }
+    }
+    catch { }
+    return $false
+}
+
+# Helper: Delete ONLY this run's isolated temp IDB and unpacked IDA sidecars (NEVER touch SQLite -wal/-shm)
+function Remove-RunTempIdbFiles {
+    param([string]$TempIdbPath)
+    if (-not $TempIdbPath) { return }
+    $baseNoExt = [System.IO.Path]::Combine(
+        [System.IO.Path]::GetDirectoryName($TempIdbPath),
+        [System.IO.Path]::GetFileNameWithoutExtension($TempIdbPath)
+    )
+    foreach ($ext in @('.i64', '.idb', '.id0', '.id1', '.id2', '.nam', '.til')) {
+        $p = "$baseNoExt$ext"
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Helper: Finalize temp IDB (promote on verified owned COMPLETE if keeping IDBs, else delete)
+function Complete-RunIdbLifecycle {
+    param(
+        [hashtable]$Info,
+        [string]$CommonDbPath,
+        [bool]$NoKeepIdbFlag
+    )
+    if ($Info.ContainsKey('IdbFinalized') -and $Info['IdbFinalized']) { return }
+    $Info['IdbFinalized'] = $true
+
+    $tempIdb = $Info['TempIdbPath']
+    $finalIdb = $Info['FinalIdbPath']
+    $exitCode = if ($Info.ContainsKey('ExitCode')) { $Info['ExitCode'] } else { -1 }
+
+    if ($exitCode -eq 0 -and (-not $NoKeepIdbFlag) -and $tempIdb -and (Test-Path -LiteralPath $tempIdb -PathType Leaf)) {
+        if (Test-RunOwnedComplete -CommonDbPath $CommonDbPath -FilePath $Info['FileName'] -RunId $Info['RunId']) {
+            try {
+                if (Test-Path -LiteralPath $finalIdb -PathType Leaf) {
+                    Remove-Item -LiteralPath $finalIdb -Force -ErrorAction SilentlyContinue
+                }
+                Move-Item -LiteralPath $tempIdb -Destination $finalIdb -Force -ErrorAction Stop
+                $Info['IdbPath'] = $finalIdb
+            }
+            catch {
+                Write-Warning "Could not promote temp IDB '$tempIdb' -> '$finalIdb': $($_.Exception.Message)"
+                $Info['IdbPath'] = $null
+            }
+        }
+        else {
+            $Info['IdbPath'] = $null
+        }
+    }
+    else {
+        $Info['IdbPath'] = $null
+    }
+
+    # Always clean up any remaining temp IDB / unpacked sidecars belonging strictly to this run_id
+    Remove-RunTempIdbFiles -TempIdbPath $tempIdb
+}
+
 function Update-CompletedProcessInfo {
     param(
         [Parameter(Mandatory = $true)]
         [AllowEmptyCollection()]
         [System.Collections.Generic.List[System.Diagnostics.Process]]$processes,
         [Parameter(Mandatory = $true)]
-        [hashtable]$processInfo
+        [hashtable]$processInfo,
+        [string]$CommonDbPath = "",
+        [bool]$NoKeepIdbFlag = $false
     )
-    
+
     foreach ($p in $processes) {
         if ($p.HasExited) {
-            $info = $processInfo[$p.BaseName]
+            $info = $processInfo[$p.JobKey]
             if ($info -and -not $info.ContainsKey('ExitCode')) {
-                # Capture exit code and duration while process object is still valid
                 try {
-                    $info['ExitCode'] = $p.ExitCode
+                    $exitCode = $p.ExitCode
+                    if ($null -eq $exitCode) { $exitCode = -1 }
+                    $info['ExitCode'] = $exitCode
                     $info['CompletedTime'] = Get-Date
-                    # Calculate and store duration in minutes
                     if ($info.StartTime) {
                         $info['DurationMinutes'] = ($info['CompletedTime'] - $info['StartTime']).TotalMinutes
                     }
-                    
-                    # Log completion notification
+
                     $fileName = [System.IO.Path]::GetFileName($info.FileName)
                     $durationStr = if ($info.DurationMinutes) {
                         if ($info.DurationMinutes -lt 1) {
@@ -1080,22 +1429,27 @@ function Update-CompletedProcessInfo {
                             "{0:N1} minutes" -f $info.DurationMinutes
                         }
                     }
-                    else { 
-                        "unknown duration" 
-                    }
-                    
-                    if ($p.ExitCode -eq 0) {
+                    else { "unknown duration" }
+
+                    if ($exitCode -eq 0) {
                         Write-Host "Completed: $fileName (PID $($p.Id)) in $durationStr - Exit code: 0" -ForegroundColor Green
                     }
                     else {
-                        Write-Host "Completed: $fileName (PID $($p.Id)) in $durationStr - Exit code: $($p.ExitCode)" -ForegroundColor Yellow
+                        $codeLabel = if ($exitCode -lt 0 -or $exitCode -gt 255) {
+                            "0x{0:X8}" -f ([uint32]($exitCode -band 0xFFFFFFFF))
+                        }
+                        else { "$exitCode" }
+                        Write-Host "Completed: $fileName (PID $($p.Id)) in $durationStr - Exit code: $codeLabel" -ForegroundColor Yellow
+                        Invoke-MarkAnalysisFailed -CommonDbPath $CommonDbPath -FilePath $info.FileName -RunId $info.RunId
                     }
+                    Complete-RunIdbLifecycle -Info $info -CommonDbPath $CommonDbPath -NoKeepIdbFlag $NoKeepIdbFlag
                 }
                 catch {
-                    # Process object may be in an invalid state
                     Write-Warning "Could not retrieve exit code for PID $($p.Id): $($_.Exception.Message)"
-                    $info['ExitCode'] = -1  # Mark as unknown failure
+                    $info['ExitCode'] = -1
                     $info['ExitCodeError'] = $_.Exception.Message
+                    Invoke-MarkAnalysisFailed -CommonDbPath $CommonDbPath -FilePath $info.FileName -RunId $info.RunId
+                    Complete-RunIdbLifecycle -Info $info -CommonDbPath $CommonDbPath -NoKeepIdbFlag $NoKeepIdbFlag
                 }
             }
         }
@@ -1103,7 +1457,6 @@ function Update-CompletedProcessInfo {
 }
 
 # Helper function to check for and kill timed-out processes
-# Returns an array of process IDs that were timed out and removed
 function Test-ProcessTimeouts {
     param(
         [Parameter(Mandatory = $true)]
@@ -1115,19 +1468,19 @@ function Test-ProcessTimeouts {
         [AllowEmptyCollection()]
         [System.Collections.Generic.List[hashtable]]$timedOutFiles,
         [Parameter(Mandatory = $true)]
-        [int]$timeoutSeconds
+        [int]$timeoutSeconds,
+        [string]$CommonDbPath = "",
+        [bool]$NoKeepIdbFlag = $false
     )
-    
-    # First, capture exit codes for any completed processes before we filter
-    Update-CompletedProcessInfo -processes $processes -processInfo $processInfo
-    
+
+    Update-CompletedProcessInfo -processes $processes -processInfo $processInfo -CommonDbPath $CommonDbPath -NoKeepIdbFlag $NoKeepIdbFlag
+
     $currentTime = Get-Date
-    # Collect processes to remove (iterate over a copy to avoid modification during enumeration)
     $processesToRemove = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
-    
+
     foreach ($p in $processes) {
         if (-not $p.HasExited) {
-            $info = $processInfo[$p.BaseName]
+            $info = $processInfo[$p.JobKey]
             if ($info -and $info.StartTime) {
                 $elapsed = ($currentTime - $info.StartTime).TotalSeconds
                 if ($elapsed -ge $timeoutSeconds) {
@@ -1138,36 +1491,30 @@ function Test-ProcessTimeouts {
                     }
                     catch {
                         Write-Warning "Failed to gracefully terminate process $($p.Id), attempting force kill..."
-                        try {
-                            Stop-Process -Id $p.Id -Force -ErrorAction Stop
-                        }
-                        catch {
-                            Write-Error "Could not kill process $($p.Id): $($_.Exception.Message)"
-                        }
+                        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { }
                     }
-                    
+
                     $info['TimedOut'] = $true
-                    $info['ExitCode'] = -999  # Special code for timeout
-                    
-                    # Record the timed-out file
+                    $info['ExitCode'] = -999
+                    Invoke-MarkAnalysisFailed -CommonDbPath $CommonDbPath -FilePath $info.FileName -RunId $info.RunId
+                    Complete-RunIdbLifecycle -Info $info -CommonDbPath $CommonDbPath -NoKeepIdbFlag $NoKeepIdbFlag
+
                     $timedOutFiles.Add(@{
                             FileName    = $info.FileName
                             LogFile     = $info.LogFile
                             ElapsedTime = [math]::Round($elapsed / 3600, 2)
                             Reason      = "Exceeded timeout of $($timeoutSeconds / 3600) hours"
                         })
-                    
                     $processesToRemove.Add($p)
                 }
             }
         }
     }
-    
-    # Remove timed-out processes from the active list (safe: iterating over separate list)
+
     foreach ($p in $processesToRemove) {
         $processes.Remove($p) | Out-Null
-        # Also remove from global tracking
         $script:ActiveIdaProcesses.Remove($p) | Out-Null
+        try { $p.Dispose() } catch { }
     }
 }
 
@@ -1181,224 +1528,243 @@ function Start-IDAProcesses {
         [string]$StorageDir,
         [int]$MaxConcurrent,
         [Parameter(Mandatory = $true)]
-        [hashtable]$analysisFlags
+        [string[]]$scriptTokens,
+        [hashtable]$existingDbMap = @{}
     )
 
-    # Get directory paths
     $extractedDbsDir = Join-Path $StorageDir "extracted_dbs"
     $extractedCodeDir = Join-Path $StorageDir "extracted_code"
     $logsDir = Join-Path $StorageDir "logs"
     $idbCacheDir = Join-Path $StorageDir "idb_cache"
-    
-    # Note: Directory locations already printed by Confirm-RequiredPaths
+    $commonDbPath = Join-Path $extractedDbsDir "analyzed_files.db"
+    $noKeepIdbFlag = $NoKeepIdb.IsPresent
+
     Write-Host "Process timeout set to: $($script:IDA_PROCESS_TIMEOUT_SECONDS / 3600) hours" -ForegroundColor Yellow
-    
-    # Use Generic.List to store process objects
+
     $processes = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
     $processInfo = @{}
     $timedOutFiles = [System.Collections.Generic.List[hashtable]]::new()
-    
-    # Track total files attempted for accurate reporting (separate from $processes which gets filtered)
+
     $totalFilesAttempted = 0
     $batchStartTime = Get-Date
-
-    # Track files that couldn't be processed due to access issues
+    $jobSeq = 0
+    $consecutiveFailures = 0
+    $circuitTripped = $false
     $skippedFiles = @()
-    
-    foreach ($file in $files) {
-        # Create a hash of the full path for uniqueness
-        try {
-            $pathHash = Get-FileHash -Path $file.FullName -Algorithm MD5 -ErrorAction Stop
-            $shortHash = $pathHash.Hash.Substring(0, $script:HASH_PREFIX_LENGTH)
-        }
-        catch {
-            Write-Warning "Cannot compute hash for '$($file.FullName)': $($_.Exception.Message)"
-            Write-Warning "  Skipping this file (may be locked or inaccessible)."
-            $skippedFiles += @{
-                FileName = $file.FullName
-                Reason   = "Cannot compute file hash: $($_.Exception.Message)"
-            }
-            continue
-        }
-        
-        # Construct unique base name using filename and hash
-        $baseNameForPaths = "$($file.Name.Replace('.', '_'))_$shortHash".ToLower()
+    $sha256Hasher = [System.Security.Cryptography.SHA256]::Create()
 
-        # Use the proper directories for SQLite DB and IDB paths
-        $dbPath = Join-Path $extractedDbsDir "$baseNameForPaths.db"
-        $idbPath = Join-Path $idbCacheDir "$baseNameForPaths.i64"
-        
-        Write-Host "Starting processing of $($file.FullName)"
-        Write-Host "SQLite Database will be stored at: $dbPath"
-        Write-Host "IDA Database (.i64) will be stored at: $idbPath"
-        
-        while ($processes.Count -ge $MaxConcurrent) {
-            # Check for timed-out processes and kill them (also captures exit codes for completed processes)
-            Test-ProcessTimeouts -processes $processes -processInfo $processInfo -timedOutFiles $timedOutFiles -timeoutSeconds $script:IDA_PROCESS_TIMEOUT_SECONDS
-            
-            # Remove completed processes from the active list (create new list to avoid modification during iteration)
-            $stillRunning = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
-            foreach ($p in $processes) {
-                if (-not $p.HasExited) {
-                    $stillRunning.Add($p)
+    try {
+        foreach ($file in $files) {
+            if ($circuitTripped) { break }
+
+            $jobSeq++
+            $jobKey = "job_$jobSeq"
+            $runId = [guid]::NewGuid().ToString()
+            $runId8 = $runId.Substring(0, 8)
+
+            # Deterministic path-based hash (zero content re-hashing; eliminates identical-copy collisions)
+            $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($file.FullName.ToLowerInvariant())
+            $hashHex = ([System.BitConverter]::ToString($sha256Hasher.ComputeHash($pathBytes)) -replace '-', '').ToLowerInvariant()
+            $shortHash = $hashHex.Substring(0, 16)
+            $baseNameForPaths = "$($file.Name.Replace('.', '_'))_$shortHash".ToLowerInvariant()
+
+            # Reuse existing analysis_db_path (joined against $extractedDbsDir) to avoid orphaning legacy DBs
+            $dbPath = $null
+            if ($existingDbMap -and $existingDbMap.ContainsKey($file.FullName)) {
+                $existingRel = $existingDbMap[$file.FullName]
+                if ($existingRel) {
+                    if ([System.IO.Path]::IsPathRooted($existingRel)) {
+                        $dbPath = $existingRel
+                    }
+                    else {
+                        $dbPath = Join-Path $extractedDbsDir ($existingRel -replace '/', '\')
+                    }
+                }
+            }
+            if (-not $dbPath) {
+                $dbPath = Join-Path $extractedDbsDir "$baseNameForPaths.db"
+            }
+
+            $finalIdbPath = Join-Path $idbCacheDir "$baseNameForPaths.i64"
+            $tempIdbPath = Join-Path $idbCacheDir "${baseNameForPaths}_${runId8}.i64"
+
+            Write-Host "Starting processing of $($file.FullName)"
+            Write-Host "SQLite Database will be stored at: $dbPath"
+            if ($noKeepIdbFlag) {
+                Write-Host "IDA Database (.i64): transient (-NoKeepIdb)"
+            }
+            else {
+                Write-Host "IDA Database (.i64) will be stored at: $finalIdbPath"
+            }
+
+            while ($processes.Count -ge $MaxConcurrent) {
+                Test-ProcessTimeouts -processes $processes -processInfo $processInfo -timedOutFiles $timedOutFiles `
+                    -timeoutSeconds $script:IDA_PROCESS_TIMEOUT_SECONDS -CommonDbPath $commonDbPath -NoKeepIdbFlag $noKeepIdbFlag
+                # Capture any process that exited between Test-ProcessTimeouts and harvest BEFORE Dispose
+                Update-CompletedProcessInfo -processes $processes -processInfo $processInfo -CommonDbPath $commonDbPath -NoKeepIdbFlag $noKeepIdbFlag
+
+                $stillRunning = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+                foreach ($p in $processes) {
+                    if (-not $p.HasExited) {
+                        $stillRunning.Add($p)
+                    }
+                    else {
+                        $pInfo = $processInfo[$p.JobKey]
+                        if ($pInfo -and $pInfo.ContainsKey('ExitCode')) {
+                            if ($pInfo['ExitCode'] -eq 0) { $consecutiveFailures = 0 } else { $consecutiveFailures++ }
+                        }
+                        $script:ActiveIdaProcesses.Remove($p) | Out-Null
+                        try { $p.Dispose() } catch { }
+                    }
+                }
+                $processes = $stillRunning
+                if ($MaxConsecutiveFailures -gt 0 -and $consecutiveFailures -ge $MaxConsecutiveFailures) {
+                    Write-Warning "Circuit breaker triggered after $consecutiveFailures consecutive failures (-MaxConsecutiveFailures=$MaxConsecutiveFailures)."
+                    $circuitTripped = $true
+                    break
+                }
+                if ($processes.Count -ge $MaxConcurrent) {
+                    Start-Sleep -Seconds 1
+                }
+            }
+            if ($circuitTripped) { break }
+
+            try {
+                # Clean up only this run's isolated temp IDB if anything collides (never touches shared IDB or SQLite WAL)
+                Remove-RunTempIdbFiles -TempIdbPath $tempIdbPath
+
+                $logFile = Join-Path $logsDir "${baseNameForPaths}_${runId8}_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+                $processArgs = [System.Collections.Generic.List[string]]::new()
+
+                # Explicit -c -o"<tempIdb>" -A (no -B; verified live indexer_is_enabled == False)
+                $processArgs.Add('-c')
+                $processArgs.Add('-o"' + $tempIdbPath + '"')
+                $processArgs.Add('-A')
+
+                # Version-gated opt-in IDA 9.5+ -d directives
+                if ($script:IDA_VERSION -and $script:IDA_VERSION -ge [version]"9.5") {
+                    if ($OversizedFuncSize -gt 0) { $processArgs.Add("-dOVERSIZED_FUNC_SIZE=$OversizedFuncSize") }
+                    if ($JumptableMaxInsns -gt 0) { $processArgs.Add("-dJUMPTABLE_MAX_INSNS=$JumptableMaxInsns") }
+                }
+
+                # Validated caller-supplied extra IDA switches
+                if ($IdaExtraArgs) {
+                    foreach ($extraTok in $IdaExtraArgs) {
+                        if (-not [string]::IsNullOrWhiteSpace($extraTok)) {
+                            $processArgs.Add($extraTok.Trim())
+                        }
+                    }
+                }
+
+                # Build per-job script tokens from the single canonical $scriptTokens array
+                $jobScriptTokens = [System.Collections.Generic.List[string]]::new()
+                $jobScriptTokens.Add("--sqlite-db")
+                $jobScriptTokens.Add($dbPath)
+                $jobScriptTokens.Add("--run-id")
+                $jobScriptTokens.Add($runId)
+                $jobScriptTokens.Add("--lock-timeout-hours")
+                $jobScriptTokens.Add([string]$TimeoutHours)
+                $jobScriptTokens.Add("--max-failed-retries")
+                $jobScriptTokens.Add([string]$MaxFailedRetries)
+                if ($noKeepIdbFlag) {
+                    $jobScriptTokens.Add("--no-keep-idb")
                 }
                 else {
-                    # Remove completed process from global tracking and dispose
-                    $script:ActiveIdaProcesses.Remove($p) | Out-Null
-                    try { $p.Dispose() } catch { }
+                    $jobScriptTokens.Add("--idb-cache-path")
+                    $jobScriptTokens.Add($finalIdbPath)
                 }
-            }
-            $processes = $stillRunning
-            Start-Sleep -Seconds 1
-        }
-        
-        # Include hash in log filename to correlate with DB files (Issue: log naming consistency)
-        try {
-            $logFile = Join-Path $logsDir "${baseNameForPaths}_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
-            
-            $processArgs = [System.Collections.Generic.List[string]]::new()
-            
-            # Always use -B for batch creation/processing
-            $processArgs.Add('-B')
-            
-            # Add the -o argument for the IDB path
-            # Use explicit string concatenation for clarity with paths that may contain spaces
-            $processArgs.Add('-o"' + $idbPath + '"')
-            
-            # Construct analysis flags for the IDA script
-            # IDA's -S argument passes the script path and args to the script interpreter.
-            # Use backslash-escaped quotes (\") for paths inside -S that need to survive
-            # through IDA's parsing to reach Python's argparse.
-            # NOTE: analysisFlags uses snake_case keys with ENABLED state (true = feature enabled)
-            #       We pass --no-* flags when the feature is DISABLED (value is $false)
-            $idaScriptArgs = [System.Collections.Generic.List[string]]::new()
-            $idaScriptArgs.Add("--sqlite-db")
-            $idaScriptArgs.Add('\"' + $dbPath + '\"')
-            
-            if (-not $analysisFlags.extract_dangerous_apis) { $idaScriptArgs.Add("--no-extract-dangerous-apis") }
-            if (-not $analysisFlags.extract_strings) { $idaScriptArgs.Add("--no-extract-strings") }
-            if (-not $analysisFlags.extract_stack_frame) { $idaScriptArgs.Add("--no-extract-stack-frame") }
-            if (-not $analysisFlags.extract_globals) { $idaScriptArgs.Add("--no-extract-globals") }
-            if (-not $analysisFlags.analyze_loops) { $idaScriptArgs.Add("--no-analyze-loops") }
-            if (-not $analysisFlags.extract_pe_info) { $idaScriptArgs.Add("--no-pe-info") }
-            if (-not $analysisFlags.extract_pe_metadata) { $idaScriptArgs.Add("--no-pe-metadata") }
-            if (-not $analysisFlags.extract_advanced_pe) { $idaScriptArgs.Add("--no-advanced-pe") }
-            if (-not $analysisFlags.extract_runtime_info) { $idaScriptArgs.Add("--no-runtime-info") }
-            if ($analysisFlags.loop_analysis_max_depth -and $analysisFlags.loop_analysis_max_depth -gt 0) {
-                $idaScriptArgs.Add("--loop-analysis-max-depth")
-                $idaScriptArgs.Add([string]$analysisFlags.loop_analysis_max_depth)
-            }
-            if ($analysisFlags.max_xrefs -and $analysisFlags.max_xrefs -gt 0) {
-                $idaScriptArgs.Add("--max-xrefs")
-                $idaScriptArgs.Add([string]$analysisFlags.max_xrefs)
-            }
-            if ($analysisFlags.force_reanalyze) { $idaScriptArgs.Add("--force-reanalyze") }
-            if ($analysisFlags.generate_cpp) { 
-                $idaScriptArgs.Add("--generate-cpp")
-                $idaScriptArgs.Add("--cpp-output-dir")
-                # Use backslash-escaped quotes for the path (survives IDA's command parsing)
-                $idaScriptArgs.Add('\"' + $extractedCodeDir + '\"')
-            }
-            if ($analysisFlags.generate_asm) {
-                $idaScriptArgs.Add("--generate-asm")
-                $idaScriptArgs.Add("--asm-output-dir")
-                $idaScriptArgs.Add('\"' + $extractedCodeDir + '\"')
-            }
-            
-            # Use full path to main.py (already validated at script startup)
-            $mainPyPath = Join-Path $PSScriptRoot "main.py"
-            $idaScriptCommand = '\"' + $mainPyPath + '\" ' + ($idaScriptArgs -join ' ')
+                foreach ($tok in $scriptTokens) {
+                    $jobScriptTokens.Add($tok)
+                }
 
-            # Add remaining arguments individually (AddRange requires explicit string[] cast in PowerShell)
-            # Use explicit string concatenation for clarity with paths that may contain spaces
-            $processArgs.Add('-A')
-            $processArgs.Add('-S"' + $idaScriptCommand + '"')
-            $processArgs.Add('-L"' + $logFile + '"')
-            $processArgs.Add('"' + $file.FullName + '"')
-            
-            $commandLine = "$IDA_PATH $($processArgs -join ' ')"
-            # Use verbose-style gray for command output to keep the main log clean
-            Write-Host "Running: $commandLine" -ForegroundColor Gray
-            
-            # Use Hidden instead of Minimized for headless/CI compatibility
-            $process = Start-Process -FilePath $IDA_PATH -ArgumentList $processArgs -PassThru -WindowStyle Hidden
-            $process | Add-Member -NotePropertyName "BaseName" -NotePropertyValue $baseNameForPaths
-            $startTime = Get-Date
-            
-            $processInfo[$baseNameForPaths] = @{
-                'FileName'    = $file.FullName
-                'BaseName'    = $baseNameForPaths
-                'DbPath'      = $dbPath
-                'CommandLine' = $commandLine
-                'LogFile'     = $logFile
-                'IdbPath'     = $idbPath
-                'StartTime'   = $startTime
-                'Pid'         = $process.Id
+                $mainPyPath = Join-Path $PSScriptRoot "main.py"
+                $idaScriptCommand = Format-IdaScriptArg -MainPyPath $mainPyPath -Tokens ([string[]]$jobScriptTokens)
+
+                $processArgs.Add('-S"' + $idaScriptCommand + '"')
+                $processArgs.Add('-L"' + $logFile + '"')
+                $processArgs.Add('"' + $file.FullName + '"')
+
+                $commandLine = "$IDA_PATH $($processArgs -join ' ')"
+                Write-Host "Running: $commandLine" -ForegroundColor Gray
+
+                $process = Start-Process -FilePath $IDA_PATH -ArgumentList $processArgs -PassThru -WindowStyle Hidden
+                # Touch .Handle immediately so Windows PowerShell 5.1 preserves .ExitCode reliably
+                $null = $process.Handle
+                $process | Add-Member -NotePropertyName "JobKey" -NotePropertyValue $jobKey
+                $process | Add-Member -NotePropertyName "BaseName" -NotePropertyValue $baseNameForPaths
+                $startTime = Get-Date
+
+                $processInfo[$jobKey] = @{
+                    'JobKey'       = $jobKey
+                    'RunId'        = $runId
+                    'FileName'     = $file.FullName
+                    'BaseName'     = $baseNameForPaths
+                    'DbPath'       = $dbPath
+                    'CommandLine'  = $commandLine
+                    'LogFile'      = $logFile
+                    'TempIdbPath'  = $tempIdbPath
+                    'FinalIdbPath' = $finalIdbPath
+                    'IdbPath'      = if ($noKeepIdbFlag) { $null } else { $finalIdbPath }
+                    'StartTime'    = $startTime
+                    'Pid'          = $process.Id
+                }
+
+                $processes.Add($process)
+                $script:ActiveCommonDbPath = $commonDbPath
+                $script:ActiveJobMeta[$jobKey] = $processInfo[$jobKey]
+                $script:ActiveIdaProcesses.Add($process)
+                $totalFilesAttempted++
+
+                Write-Host "Started IDA process for $($file.FullName) (PID: $($process.Id), run_id: $runId8)"
+                Write-Host "Log file: $logFile"
             }
-            
-            $processes.Add($process)
-            # Track process globally for cleanup on script interruption
-            $script:ActiveIdaProcesses.Add($process)
-            # Track that we've successfully started processing this file
-            $totalFilesAttempted++
-            
-            Write-Host "Started IDA process for $($file.FullName) (PID: $($process.Id))"
-            Write-Host "Log file: $logFile"
-            Write-Host "IDB file: $idbPath"
-        }
-        catch {
-            Write-Error "Failed to start IDA process for $($file.FullName)"
-            Write-Error $_.Exception.Message
-            # Still count this as attempted even if it failed to start
-            $totalFilesAttempted++
-            continue
+            catch {
+                Write-Error "Failed to start IDA process for $($file.FullName): $($_.Exception.Message)"
+                Remove-RunTempIdbFiles -TempIdbPath $tempIdbPath
+                $totalFilesAttempted++
+                $consecutiveFailures++
+                continue
+            }
         }
     }
-    
-    # Wait for all IDA processes to complete (outside the foreach loop)
+    finally {
+        $sha256Hasher.Dispose()
+    }
+
+    # Wait for all IDA processes to complete
     Write-Host "Waiting for all IDA processes to complete..."
     $lastStatusTime = Get-Date
     while ($processes | Where-Object { -not $_.HasExited }) {
-        # Check for timed-out processes (also captures exit codes for completed processes)
-        Test-ProcessTimeouts -processes $processes -processInfo $processInfo -timedOutFiles $timedOutFiles -timeoutSeconds $script:IDA_PROCESS_TIMEOUT_SECONDS
-        
-        # Get active processes for status display
-        $activeProcesses = $processes | Where-Object { -not $_.HasExited }
-        $runningCount = @($activeProcesses).Count
-        
-        # Output status at configured interval to avoid spam but keep user informed
+        Test-ProcessTimeouts -processes $processes -processInfo $processInfo -timedOutFiles $timedOutFiles `
+            -timeoutSeconds $script:IDA_PROCESS_TIMEOUT_SECONDS -CommonDbPath $commonDbPath -NoKeepIdbFlag $noKeepIdbFlag
+
+        $activeProcesses = @($processes | Where-Object { -not $_.HasExited })
+        $runningCount = $activeProcesses.Count
+
         $currentTime = Get-Date
         if (($currentTime - $lastStatusTime).TotalSeconds -ge $script:STATUS_UPDATE_INTERVAL_SECONDS) {
             if ($runningCount -gt 0) {
-                # Calculate progress: completed = total started - still running
-                $completedCount = $totalFilesAttempted - $runningCount
-                Write-Host "[$completedCount/$totalFilesAttempted completed] Still running: $runningCount processes..."
-                # Show status of all running processes
+                $doneCount = @($processInfo.Values | Where-Object { $_.ContainsKey('ExitCode') }).Count
+                Write-Host "[$doneCount/$totalFilesAttempted completed] Still running: $runningCount processes..."
                 foreach ($p in $activeProcesses) {
-                    $info = $processInfo[$p.BaseName]
+                    $info = $processInfo[$p.JobKey]
                     if ($info -and $info.StartTime) {
                         $elapsedMinutes = ($currentTime - $info.StartTime).TotalMinutes
-                        $elapsedStr = if ($elapsedMinutes -lt 1) {
-                            "{0:N0} seconds" -f ($elapsedMinutes * 60)
-                        }
-                        else {
-                            "{0:N1} minutes" -f $elapsedMinutes
-                        }
+                        $elapsedStr = if ($elapsedMinutes -lt 1) { "{0:N0} seconds" -f ($elapsedMinutes * 60) } else { "{0:N1} minutes" -f $elapsedMinutes }
                         Write-Host "  PID $($p.Id): $([System.IO.Path]::GetFileName($info.FileName)) - running for $elapsedStr"
                     }
                 }
             }
             $lastStatusTime = $currentTime
         }
-        
+
         Start-Sleep -Seconds $script:PROCESS_POLL_INTERVAL_SECONDS
     }
-    
-    # Final pass: capture exit codes for all remaining completed processes
-    Update-CompletedProcessInfo -processes $processes -processInfo $processInfo
-    
-    # Dispose all process objects now that we've captured their exit codes
+
+    Update-CompletedProcessInfo -processes $processes -processInfo $processInfo -CommonDbPath $commonDbPath -NoKeepIdbFlag $noKeepIdbFlag
+
     foreach ($p in $processes) {
+        $script:ActiveIdaProcesses.Remove($p) | Out-Null
         try { $p.Dispose() } catch { }
     }
 
@@ -2008,21 +2374,17 @@ if ($PSCmdlet.ParameterSetName -eq 'Pid') {
     }
 }
 
-# Pre-flight check: Verify Python is installed and accessible
+# Pre-flight check: Verify Python 3 (>= 3.8) is installed (supports py -3, python.exe, python3.exe)
 Write-Host "Checking Python installation..." -ForegroundColor Yellow
-try {
-    $pythonVersion = & python.exe --version 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "Python returned non-zero exit code"
-    }
-    Write-Host "Found Python: $pythonVersion" -ForegroundColor Green
-}
-catch {
-    Write-Error "Python is not installed or not accessible in PATH."
-    Write-Error "Please install Python 3.x and ensure 'python.exe' is available in your system PATH."
+$pyInfo = Find-Python3
+if (-not $pyInfo) {
+    Write-Error "Python 3.8+ is not installed or accessible via 'py -3', 'python.exe', or 'python3.exe'."
     Write-Error "Download Python from: https://www.python.org/downloads/"
     exit $script:EXIT_PYTHON_ERROR
 }
+$script:PythonExe = $pyInfo.Exe
+$script:PythonPrefixArgs = $pyInfo.Prefix
+Write-Host "Found Python $($pyInfo.Version): $($script:PythonExe) $($script:PythonPrefixArgs -join ' ')" -ForegroundColor Green
 
 # Validate required scripts exist before proceeding
 $mainPyPath = Join-Path $PSScriptRoot "main.py"
@@ -2083,53 +2445,106 @@ else {
 # Start transcript logging after required directories are ensured.
 Start-ExecutionTranscript -StorageDir $StorageDir
 
-# Prepare Analysis Flags
-# These flags are passed to both the checker and the IDA script for consistency.
-$analysisFlags = @{
-    extract_dangerous_apis = -not $NoExtractDangerousApis.IsPresent
-    extract_strings        = -not $NoExtractStrings.IsPresent
-    extract_stack_frame    = -not $NoExtractStackFrame.IsPresent
-    extract_globals        = -not $NoExtractGlobals.IsPresent
-    analyze_loops          = -not $NoAnalyzeLoops.IsPresent
-    extract_pe_info        = -not $NoPeInfo.IsPresent
-    extract_pe_metadata    = -not $NoPeMetadata.IsPresent
-    extract_advanced_pe    = -not $NoAdvancedPe.IsPresent
-    extract_runtime_info   = -not $NoRuntimeInfo.IsPresent
-    loop_analysis_max_depth = $LoopAnalysisMaxDepth
-    max_xrefs              = $MaxXrefs
-    force_reanalyze        = $ForceReanalyze.IsPresent
-    generate_cpp           = -not $NoGenerateCpp.IsPresent
-    generate_asm           = $GenerateAsm.IsPresent
+# Build ONE canonical raw CLI token array shared identically by check_analyzed_files.py and idat.exe -S
+$extractedCodeDir = Join-Path $StorageDir "extracted_code"
+$scriptTokenList = [System.Collections.Generic.List[string]]::new()
+if ($NoExtractDangerousApis.IsPresent) { $scriptTokenList.Add("--no-extract-dangerous-apis") }
+if ($NoExtractStrings.IsPresent) { $scriptTokenList.Add("--no-extract-strings") }
+if ($NoExtractStackFrame.IsPresent) { $scriptTokenList.Add("--no-extract-stack-frame") }
+if ($NoExtractGlobals.IsPresent) { $scriptTokenList.Add("--no-extract-globals") }
+if ($NoAnalyzeLoops.IsPresent) { $scriptTokenList.Add("--no-analyze-loops") }
+if ($NoPeInfo.IsPresent) { $scriptTokenList.Add("--no-pe-info") }
+if ($NoPeMetadata.IsPresent) { $scriptTokenList.Add("--no-pe-metadata") }
+if ($NoAdvancedPe.IsPresent) { $scriptTokenList.Add("--no-advanced-pe") }
+if ($NoRuntimeInfo.IsPresent) { $scriptTokenList.Add("--no-runtime-info") }
+if ($NoHexraysDetails.IsPresent) { $scriptTokenList.Add("--no-hexrays-details") }
+if ($NoInterprocedural.IsPresent) { $scriptTokenList.Add("--no-interprocedural") }
+if ($ForceReanalyze.IsPresent) { $scriptTokenList.Add("--force-reanalyze") }
+if (-not $NoGenerateCpp.IsPresent) {
+    $scriptTokenList.Add("--generate-cpp")
+    $scriptTokenList.Add("--cpp-output-dir")
+    $scriptTokenList.Add($extractedCodeDir)
 }
+if ($GenerateAsm.IsPresent) {
+    $scriptTokenList.Add("--generate-asm")
+    $scriptTokenList.Add("--asm-output-dir")
+    $scriptTokenList.Add($extractedCodeDir)
+}
+if ($ThunkDepth -ge 0) {
+    $scriptTokenList.Add("--thunk-depth")
+    $scriptTokenList.Add([string]$ThunkDepth)
+}
+if ($MinCallConf -gt 0) {
+    $scriptTokenList.Add("--min-call-conf")
+    $scriptTokenList.Add([string]$MinCallConf)
+}
+if ($LoopAnalysisMaxDepth -gt 0) {
+    $scriptTokenList.Add("--loop-analysis-max-depth")
+    $scriptTokenList.Add([string]$LoopAnalysisMaxDepth)
+}
+if ($MaxXrefs -gt 0) {
+    $scriptTokenList.Add("--max-xrefs")
+    $scriptTokenList.Add([string]$MaxXrefs)
+}
+$isIda95Plus = ($null -ne $script:IDA_VERSION) -and ($script:IDA_VERSION -ge [version]"9.5")
+if ($OversizedFuncSize -gt 0) {
+    if ($isIda95Plus) {
+        $scriptTokenList.Add("--oversized-func-size")
+        $scriptTokenList.Add([string]$OversizedFuncSize)
+    }
+    else {
+        Write-Warning "-OversizedFuncSize requires IDA 9.5+; ignoring and omitting from analysis_flags."
+    }
+}
+if ($JumptableMaxInsns -gt 0) {
+    if ($isIda95Plus) {
+        $scriptTokenList.Add("--jumptable-max-insns")
+        $scriptTokenList.Add([string]$JumptableMaxInsns)
+    }
+    else {
+        Write-Warning "-JumptableMaxInsns requires IDA 9.5+; ignoring and omitting from analysis_flags."
+    }
+}
+if ($IdaExtraArgs -and $IdaExtraArgs.Count -gt 0) {
+    $joinedExtra = ($IdaExtraArgs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join ' '
+    if ($joinedExtra) {
+        # Emit single '='-joined token so leading-dash IDA switches survive Python argparse
+        $scriptTokenList.Add("--ida-extra-args=$joinedExtra")
+    }
+}
+$scriptTokens = [string[]]$scriptTokenList
 
-# Determine which files to analyze based on the parameter set used
-$candidateFiles = @()
-$pidModeInfoList = @()  # Store process info list for PID mode reporting
+# Determine which files to analyze based on the parameter set used (O(n) Generic.List)
+$candidateFileList = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+$pidModeInfoList = @()
 
 if ($PSCmdlet.ParameterSetName -eq 'Directory') {
     foreach ($dir in @($ExtractDir)) {
         if (-not $dir) { continue }
         $found = Get-CandidateFilesFromDirectory -ExtractDir $dir
-        if ($found) { $candidateFiles += $found }
+        if ($found) { foreach ($f in $found) { $candidateFileList.Add($f) } }
     }
     foreach ($dir in @($ExtractDirRecursive)) {
         if (-not $dir) { continue }
         $found = Get-CandidateFilesFromDirectory -ExtractDir $dir -Recursive
-        if ($found) { $candidateFiles += $found }
+        if ($found) { foreach ($f in $found) { $candidateFileList.Add($f) } }
     }
 }
 elseif ($PSCmdlet.ParameterSetName -eq 'FileList') {
-    $candidateFiles = Get-CandidateFilesFromFileList -filePath $FilesToAnalyze
+    foreach ($f in (Get-CandidateFilesFromFileList -filePath $FilesToAnalyze)) {
+        $candidateFileList.Add($f)
+    }
 }
 elseif ($PSCmdlet.ParameterSetName -eq 'Pid') {
     foreach ($targetPidValue in $TargetPid) {
         $info = Get-CandidateFilesFromPid -ProcessId $targetPidValue -StorageDir $StorageDir
-        if ($info.Files) { $candidateFiles += $info.Files }
+        if ($info.Files) { foreach ($f in $info.Files) { $candidateFileList.Add($f) } }
         $pidModeInfoList += $info
     }
 }
+$candidateFiles = [array]$candidateFileList
 
-# Deduplicate candidate files by full path (same file may appear from multiple dirs or PIDs)
+# Deduplicate candidate files by full path
 if ($candidateFiles.Count -gt 0) {
     $beforeCount = $candidateFiles.Count
     $candidateFiles = @($candidateFiles | Sort-Object -Property FullName -Unique)
@@ -2139,16 +2554,19 @@ if ($candidateFiles.Count -gt 0) {
     }
 }
 
-# Filter out files that have already been analyzed
-$files = Select-UnprocessedFiles -candidateFiles $candidateFiles -StorageDir $StorageDir -analysisFlags $analysisFlags
+# Filter out files that have already been analyzed via shared Python engine
+$filterResult = Select-UnprocessedFiles `
+    -candidateFiles $candidateFiles `
+    -StorageDir $StorageDir `
+    -scriptTokens $scriptTokens `
+    -staleLockHours $TimeoutHours `
+    -maxFailedRetries $MaxFailedRetries
+$files = $filterResult.Files
+$existingDbMap = $filterResult.ExistingDbMap
 
 # Symbol Download Phase
-# Download symbols for the files that will be analyzed (before IDA starts)
 if ($script:downloadSymbolsEnabled -and $files.Count -gt 0) {
-    # Set _NT_SYMBOL_PATH environment variable (user-level + current process)
     Set-SymbolPath -SymbolStorePath $SymbolStorePath -SymbolServerUrl $SymbolServerUrl
-    
-    # Download symbols using symchk
     $logsDir = Join-Path $StorageDir "logs"
     Start-SymbolDownload -Files $files -SymchkExePath $script:SYMCHK_PATH `
         -SymbolStorePath $SymbolStorePath -SymbolServerUrl $SymbolServerUrl `
@@ -2162,7 +2580,8 @@ if ($files.Count -gt 0) {
             -IDA_PATH $IDA_PATH `
             -StorageDir $StorageDir `
             -MaxConcurrent $MaxConcurrentProcesses `
-            -analysisFlags $analysisFlags
+            -scriptTokens $scriptTokens `
+            -existingDbMap $existingDbMap
         
         # Generate extraction report
         $reportParams = @{

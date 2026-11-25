@@ -12,12 +12,19 @@ FT_MEM = 4    # Memory/indirect call
 FT_VTB = 8    # VTable reference
 FT_SYS = 16   # Syscall stub / inlined syscall
 
+# IDA func_t flag constant (mirrors ida_funcs.FUNC_LIB so IDA-free modules
+# like cpp_generator, asm_generator, and module_profile need not import IDA).
+IDA_FUNC_LIB = 0x00000004
+
 # Process exit codes
 EXIT_SUCCESS = 0
 EXIT_FAILURE = 1
+EXIT_ARG_ERROR = 2
+EXIT_UNSUPPORTED_SDK = 3
 
 # Analysis Limits
 MAX_TLS_CALLBACKS = 256          # Maximum TLS callbacks to enumerate
+MAX_ANALYSIS_ERRORS = 100        # Maximum analysis_errors entries serialized per function
 DEFAULT_THUNK_DEPTH = 5          # Default depth for thunk resolution
 CACHE_MAX_SIZE = 100000          # Maximum memoization cache entries
 VTABLE_SEARCH_LIMIT = 20         # Backward instruction search limit for vtable analysis
@@ -69,6 +76,7 @@ DECOMPILATION_FAILURE_EXACT = frozenset({
     "Decompiler returned None",
     "Decompilation produced empty output",
     "Decompilation timed out",
+    "Decompilation skipped (blacklisted)",
 })
 DECOMPILATION_FAILURE_PREFIX = "Decompilation failed:"
 
@@ -88,6 +96,7 @@ DECOMPILATION_FAILURE_SQL_FILTER = (
     "AND decompiled_code != 'Decompiler returned None' "
     "AND decompiled_code != 'Decompilation produced empty output' "
     "AND decompiled_code != 'Decompilation timed out' "
+    "AND decompiled_code != 'Decompilation skipped (blacklisted)' "
     "AND decompiled_code NOT LIKE 'Decompilation failed:%'"
 )
 
@@ -97,22 +106,15 @@ DECOMPILATION_FAILURE_SQL_MATCH = (
     "OR decompiled_code = 'Decompiler returned None' "
     "OR decompiled_code = 'Decompilation produced empty output' "
     "OR decompiled_code = 'Decompilation timed out' "
+    "OR decompiled_code = 'Decompilation skipped (blacklisted)' "
     "OR decompiled_code LIKE 'Decompilation failed:%'"
 )
 
 # Per-module decompilation blacklist.
-# Keys are lowercase module filenames (e.g. "appxdeploymentclient.dll").
-# Values are sets of function name substrings -- if any substring matches
-# the demangled function name, decompilation is skipped for that function.
-# Use "*" as the sole entry to skip ALL decompilation for that module.
-DECOMPILATION_BLACKLIST: dict = {
-    "appxdeploymentclient.dll": {
-        "StateRepository::ResourcePriority::AutoThreadPriority<22",
-    },
-    "windows.globalization.dll": {
-        "EastAsianLunisolarCalendar::CurrentMajorSolarTerm",
-    },
-}
+# Empty by default: IDA 9.5's native set_decompiler_timeout() / MERR_TIMEOUT
+# (and _DecompileTimeoutHook on IDA 9.1-9.4) bound slow functions structurally
+# without hardcoded module-specific overrides.
+DECOMPILATION_BLACKLIST: dict = {}
 
 # Database Performance Configuration
 COMMIT_TIME_SLOW_THRESHOLD = 2.0  # Seconds - reduce batch size if commit takes longer
@@ -391,25 +393,33 @@ def _strip_import_prefix(sym_name: str) -> str:
 
 def is_dangerous_api(func_name: str) -> bool:
     """
-    Check if a function name (with or without import prefixes) is a dangerous API call.
-    
-    :param func_name: The function name to check
-    :return: True if the function is considered dangerous, False otherwise
+    Check if a function name (with or without import prefixes, x86 stdcall ``(x,...)``
+    stubs, or x86 cdecl leading ``_``) is a dangerous API call.
     """
     if not func_name:
         return False
-    
+
     # Check the raw name first
     if func_name.lower() in DANGEROUS_API_CALLS:
         return True
-    
+
     # Strip import prefixes and check again
     stripped_name = _strip_import_prefix(func_name)
     if stripped_name.lower() in DANGEROUS_API_CALLS:
         return True
-    
+
     # Check for WPP_ prefix (Windows software tracing)
     if stripped_name.startswith("WPP_"):
         return True
-    
+
+    # Normalize 32-bit x86 IDA decorations: trailing "(x,x,...)" stub and cdecl leading "_"
+    base_name = stripped_name
+    if "(" in base_name and base_name.endswith(")"):
+        base_name = base_name.split("(", 1)[0].strip()
+        if base_name.lower() in DANGEROUS_API_CALLS:
+            return True
+    if base_name.startswith("_") and len(base_name) > 1:
+        if base_name.lstrip("_").lower() in DANGEROUS_API_CALLS:
+            return True
+
     return False

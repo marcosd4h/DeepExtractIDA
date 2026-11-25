@@ -23,6 +23,7 @@ except ImportError:
     import idaapi as ida_allins
 
 from . import constants
+from . import ida_compat
 from .logging_utils import debug_print, _cached_getseg
 from .name_extraction import get_function_name_at
 
@@ -274,66 +275,97 @@ def analyze_vtable_structure(ea: int, target_addr: int) -> Dict[str, Any]:
         return {}
 
 
-def find_vtable_base_address(ea, obj_reg):
+def find_vtable_base_address(ea, vtbl_reg):
     """
-    Attempts to find the vtable base address by analyzing data flow.
-    
-    :param ea: The call instruction address  
-    :param obj_reg: The register holding the object pointer
-    :return: Vtable base address or BADADDR
+    Attempts to find the vtable base address loaded into *vtbl_reg* prior to *ea*.
+
+    Uses ``ida_regfinder`` first (CFG-aware), then falls back on x86/x64 to
+    tracking writes *into* ``vtbl_reg`` (``Op1.reg == vtbl_reg``) via
+    ``lea vtbl_reg, [vtable_mem]`` or ``mov vtbl_reg, [obj]`` (accepting both
+    ``o_phrase`` and ``o_displ`` with offset 0).
     """
     try:
-        # Look backward through instructions to find vtable loading
+        # 1. CFG-aware structural resolution via ida_regfinder
+        try:
+            import ida_regfinder
+            rvi = ida_regfinder.reg_value_info_t()
+            if ida_compat.find_reg_value_info(rvi, ea, vtbl_reg):
+                val = ida_compat.rvi_get_num(rvi)
+                if val is not None and ida_bytes.is_mapped(val):
+                    return val
+        except Exception:
+            pass
+
+        if not ida_compat.is_x86_family():
+            return ida_idaapi.BADADDR
+
+        # 2. x86/x64 backward fallback tracking writes INTO vtbl_reg (Op1.reg == vtbl_reg)
         search_limit = constants.VTABLE_SEARCH_LIMIT
         current_ea = ea
-        # Compute lower search bound: function start or a safe fallback
-        func = ida_funcs.get_func(ea)
+        func = ida_compat.get_func_info(ea)
         minea = func.start_ea if func else 0
-        
-        for i in range(search_limit):
+
+        for _ in range(search_limit):
             current_ea = ida_bytes.prev_head(current_ea, minea)
             if current_ea == ida_idaapi.BADADDR:
                 break
-                
+
             insn = ida_ua.insn_t()
             if not ida_ua.decode_insn(insn, current_ea):
                 continue
-                
-            # Look for MOV reg, [obj_reg] - loading vtable pointer
-            if (insn.itype == ida_allins.NN_mov and 
-                insn.Op1.type == ida_ua.o_reg and
-                insn.Op2.type == ida_ua.o_displ and 
-                insn.Op2.reg == obj_reg):
-                
-                # This might be loading the vtable pointer
-                # The vtable is typically at offset 0 of the object
-                if insn.Op2.addr == 0:
-                    # Try to resolve the actual vtable address
-                    return resolve_memory_reference(current_ea, insn.Op2)
-                    
-            # Look for LEA reg, vtable_symbol
-            elif (insn.itype == ida_allins.NN_lea and
-                  insn.Op1.type == ida_ua.o_reg and
-                  insn.Op1.reg == obj_reg):
+
+            if insn.Op1.type != ida_ua.o_reg or insn.Op1.reg != vtbl_reg:
+                continue
+
+            # Direct LEA vtbl_reg, vtable_symbol
+            if insn.itype == ida_allins.NN_lea and insn.Op2.type in (ida_ua.o_mem, ida_ua.o_displ):
+                eff = _compute_effective_address(insn, insn.Op2)
+                if eff != ida_idaapi.BADADDR:
+                    return eff
+
+            # MOV vtbl_reg, [obj] (o_phrase or o_displ with addr == 0) or [global]
+            if insn.itype == ida_allins.NN_mov:
+                if insn.Op2.type == ida_ua.o_imm and ida_bytes.is_mapped(insn.Op2.value):
+                    return insn.Op2.value
                 if insn.Op2.type == ida_ua.o_mem:
-                    return insn.Op2.addr
-                    
+                    return resolve_memory_reference(current_ea, insn.Op2)
+                if insn.Op2.type == ida_ua.o_phrase or (
+                    insn.Op2.type == ida_ua.o_displ and insn.Op2.addr == 0
+                ):
+                    return resolve_memory_reference(current_ea, insn.Op2)
+                if insn.Op2.type == ida_ua.o_reg:
+                    vtbl_reg = insn.Op2.reg
+                    continue
+            break
+
         return ida_idaapi.BADADDR
-        
+
     except Exception as e:
         debug_print(f"Error finding vtable base: {e}")
         return ida_idaapi.BADADDR
 
 
 def _resolve_register_value(ea: int, reg: int) -> int:
-    """Best-effort resolution of a register value by scanning backwards."""
+    """Best-effort resolution of a register value using ida_regfinder + backward fallback."""
     try:
+        try:
+            import ida_regfinder
+            rvi = ida_regfinder.reg_value_info_t()
+            if ida_compat.find_reg_value_info(rvi, ea, reg):
+                val = ida_compat.rvi_get_num(rvi)
+                if val is not None:
+                    return val
+        except Exception:
+            pass
+
+        if not ida_compat.is_x86_family():
+            return ida_idaapi.BADADDR
+
         current_ea = ea
         tracked_reg = reg
         search_limit = constants.VTABLE_SEARCH_LIMIT
         frame_regs = {"rbp", "ebp", "rsp", "esp"}
-        # Compute lower search bound: function start or a safe fallback
-        func = ida_funcs.get_func(ea)
+        func = ida_compat.get_func_info(ea)
         minea = func.start_ea if func else 0
 
         for _ in range(search_limit):
@@ -490,8 +522,7 @@ def is_valid_function_pointer(addr: int) -> bool:
             return False
             
         # Check if there's a function at this address
-        func = ida_funcs.get_func(addr)
-        if func:
+        if ida_compat.get_func_start(addr) != ida_idaapi.BADADDR:
             return True
             
         # Check if it's the start of code

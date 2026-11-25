@@ -20,6 +20,7 @@ import ida_ida
 import ida_nalt
 
 from . import constants
+from . import ida_compat
 from .logging_utils import debug_print, safe_decode, _cached_getseg
 from .import_resolution import get_module_name_from_import as _get_module_name_from_import
 
@@ -185,7 +186,7 @@ def get_raw_function_name(ea: int) -> str:
         
         if not mangled_name:
             # Fallback for names at addresses that might not be the start of a function
-            func = ida_funcs.get_func(ea)
+            func = ida_compat.get_func_info(ea)
             if func:
                 mangled_name = _cached_get_func_name(func.start_ea)
             else:
@@ -244,7 +245,7 @@ def get_raw_function_name(ea: int) -> str:
                 # DEEP SEARCH: Scan back for the nearest named symbol (e.g. start of vtable)
                 seg = _cached_getseg(ea)
                 if seg:
-                    seg_name = ida_segment.get_segm_name(seg)
+                    seg_name = seg.name
                     
                     # Detailed handling for exception metadata
                     if seg_name in [".pdata", "pdata"]:
@@ -398,28 +399,36 @@ def get_raw_function_name(ea: int) -> str:
                     return f"{seg_name}:0x{ea:X}"
                 return f"sub_{ea:X}"
 
-        # 2. Demangle the name using cached API to avoid repeated demanglings
-        demangled_name = _cached_demangle_name(mangled_name, ida_name.MNG_SHORT_FORM)
-        
-        # Check for truncation in short form (heuristic: unbalanced brackets)
-        # If it looks truncated or suspiciously short compared to a potentially long template, try Long Form
+        # 2. Demangle the name using cached API (drop __imp_ / j_ wrappers cleanly)
+        short_mask = (
+            ida_name.MNG_SHORT_FORM
+            | getattr(ida_name, "MNG_DROP_IMP", 0)
+            | getattr(ida_name, "MNG_IGN_JMP", 0)
+        )
+        demangled_name = _cached_demangle_name(mangled_name, short_mask)
+        if not demangled_name and hasattr(ida_name, "get_demangled_name"):
+            demangled_name = ida_name.get_demangled_name(ea, short_mask, 0) or None
+
+        # Check for truncation in short form (unbalanced template brackets)
         is_potentially_truncated = False
         if demangled_name:
-             if demangled_name.count('<') != demangled_name.count('>'):
-                 is_potentially_truncated = True
-        
-        if is_potentially_truncated:
-             # Fallback to recovery from long form
-             long_demangled = _cached_demangle_name(mangled_name, ida_name.MNG_LONG_FORM)
-             if long_demangled:
-                 recovered_name = _extract_name_from_signature(long_demangled)
-                 if recovered_name:
-                     demangled_name = recovered_name
+            if demangled_name.count('<') != demangled_name.count('>'):
+                is_potentially_truncated = True
 
-        # 3. If demangling fails, use the mangled name. If it succeeds, clean it up.
+        if is_potentially_truncated:
+            long_demangled = _cached_demangle_name(mangled_name, ida_name.MNG_LONG_FORM)
+            if long_demangled:
+                recovered_name = _extract_name_from_signature(long_demangled)
+                if recovered_name:
+                    demangled_name = recovered_name
+
+        # 3. If demangling fails, preserve verbatim IDA 9.5 names (e.g. receiver
+        # syntax pkg.(*Type).Method) unless the name ends with a parameter list.
         if demangled_name is None:
-            # Fallback: still attempt to strip parameters from user-applied names
-            raw_name = mangled_name.split('(')[0]
+            if mangled_name.endswith(')') and '(' in mangled_name:
+                raw_name = _strip_func_args(mangled_name)
+            else:
+                raw_name = mangled_name
         else:
             # Strip parameters using smart stripper that respects templates
             raw_name = _strip_func_args(demangled_name)
@@ -541,7 +550,7 @@ def get_function_name_at(ea: int) -> Optional[Dict[str, str]]:
         return None
 
     mangled_name_str = None
-    func = ida_funcs.get_func(ea)
+    func = ida_compat.get_func_info(ea)
     if func:
         mangled_name_str = ida_funcs.get_func_name(func.start_ea)
     else:

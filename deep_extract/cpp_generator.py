@@ -3,6 +3,7 @@ C++ file generation for the extraction tool.
 Adapted from file_generator.py to work with extraction_tool database schema.
 """
 import hashlib
+import html
 import json
 import os
 import pathlib
@@ -10,7 +11,7 @@ import re
 import sqlite3
 import sys
 import textwrap
-from typing import List, Set, Tuple, Optional, Any
+from typing import Dict, List, Set, Tuple, Optional, Any
 
 # Use consistent logging approach across modules
 from .logging_utils import debug_print
@@ -26,6 +27,25 @@ class CppGenerator:
         self.module_name = module_name
         # Use long-path prefix on Windows so deeply-nested output dirs succeed
         self._long_path(self.output_dir).mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _md_code_span(text: str) -> str:
+        """Wrap *text* in a Markdown code span safely even when *text* contains backticks."""
+        if not text:
+            return "``"
+        max_run = 0
+        cur_run = 0
+        for ch in text:
+            if ch == "`":
+                cur_run += 1
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                cur_run = 0
+        fence = "`" * (max_run + 1)
+        if text.startswith("`") or text.endswith("`") or text.startswith(" ") or text.endswith(" "):
+            return f"{fence} {text} {fence}"
+        return f"{fence}{text}{fence}"
     
     # Maximum base filename length (without .cpp extension).
     # NTFS allows 255-char filenames; we reserve room for the extension and
@@ -139,6 +159,7 @@ class CppGenerator:
         """Generate C++ source files from extracted functions."""
         class_methods_data = []
         standalone_functions_data = []
+        func_flags_by_name: Dict[str, int] = {}
         cpp_files_generated = 0
         md_files_generated = 0
         missing_signature_count = 0
@@ -148,6 +169,11 @@ class CppGenerator:
         for func_row in processed_funcs:
             row_keys = func_row.keys()
             original_name = func_row['function_name']
+            if original_name and 'function_flags' in row_keys and func_row['function_flags'] is not None:
+                try:
+                    func_flags_by_name[original_name] = int(func_row['function_flags'])
+                except (TypeError, ValueError):
+                    pass
             original_signature = func_row['function_signature']
             signature_extended = (func_row['function_signature_extended']
                                  if 'function_signature_extended' in row_keys else None)
@@ -206,6 +232,7 @@ class CppGenerator:
         cpp_count, class_index = self._generate_class_method_files(class_methods_data)
         cpp_files_generated += cpp_count
         for name, entry in class_index.items():
+            entry["is_flirt_lib"] = bool(func_flags_by_name.get(name, 0) & constants.IDA_FUNC_LIB)
             function_index[name] = entry
         
         # Generate standalone function files
@@ -217,6 +244,7 @@ class CppGenerator:
                     if f not in function_index[name]["files"]:
                         function_index[name]["files"].append(f)
                 continue
+            entry["is_flirt_lib"] = bool(func_flags_by_name.get(name, 0) & constants.IDA_FUNC_LIB)
             function_index[name] = entry
 
         self._merge_failed_functions(function_index, failed_funcs_for_index)
@@ -258,17 +286,15 @@ class CppGenerator:
                     not constants.is_decompilation_failure(decompiled_code)):
                 function_names.append(original_name)
         
-        # Generate markdown documentation
+        # Generate markdown & JSON documentation (even when 0 functions were decompiled,
+        # e.g. ASM-only 32-bit runs without Hex-Rays, so file_info.json/md are always produced).
         report_files_generated = 0
-        if function_names:
-            try:
-                report_files_generated = self.generate_file_info_markdown(function_names, db_path)
-                debug_print("Successfully generated markdown documentation")
-            except Exception as e:
-                debug_print(f"ERROR - Failed to generate markdown documentation "
-                           f"(db_path='{db_path}', {len(function_names)} functions): {e}")
-        else:
-            debug_print("WARNING - No valid functions found for markdown generation")
+        try:
+            report_files_generated = self.generate_file_info_markdown(function_names, db_path)
+            debug_print("Successfully generated markdown documentation")
+        except Exception as e:
+            debug_print(f"ERROR - Failed to generate markdown documentation "
+                       f"(db_path='{db_path}', {len(function_names)} functions): {e}")
         
         # Summary logging
         debug_print(f"Generation complete: {cpp_files_generated} C++ files, "
@@ -500,10 +526,12 @@ class CppGenerator:
             mangled_name = func_row['mangled_name'] if 'mangled_name' in row_keys else None
             function_id = func_row['function_id'] if 'function_id' in row_keys else None
             has_assembly = bool(func_row['assembly_code']) if 'assembly_code' in row_keys else False
+            func_flags = int(func_row['function_flags'] or 0) if 'function_flags' in row_keys else 0
 
             function_index[function_name] = {
                 "files": [],
                 "library": self._detect_library_tag(function_name, mangled_name),
+                "is_flirt_lib": bool(func_flags & constants.IDA_FUNC_LIB),
                 "function_id": function_id,
                 "has_decompiled": False,
                 "has_assembly": has_assembly
@@ -561,8 +589,14 @@ class CppGenerator:
 
     @staticmethod
     def _wrap_cpp_code_lines(cpp_code: str) -> List[str]:
-        # Process and wrap the C++ code (comments and string literals only)
-        processed_cpp = cpp_code.replace("\\n", "\n").replace("`", "'").strip()
+        # Process and wrap the C++ code (comments and string literals only).
+        # Only expand literal "\\n" escapes when the input has no real newlines
+        # (legacy single-line escaped text), so real multi-line C++ string literals
+        # such as L"...\n" are never broken across lines.
+        if "\n" not in cpp_code and "\\n" in cpp_code:
+            processed_cpp = cpp_code.replace("\\n", "\n").replace("`", "'").strip()
+        else:
+            processed_cpp = cpp_code.replace("`", "'").strip()
         wrapped_cpp_lines = []
         in_multiline_comment = False
 
@@ -981,7 +1015,8 @@ class CppGenerator:
             # Write collapsible sections for each class (limit to top 20 classes by method count)
             sorted_classes = sorted(classes_dict.items(), key=lambda x: -len(x[1]))[:20]
             for class_name, methods in sorted_classes:
-                md_file.write(f"<details>\n<summary><b>{class_name}</b> ({len(methods)} methods)</summary>\n\n")
+                escaped_class = html.escape(class_name, quote=False)
+                md_file.write(f"<details>\n<summary><b>{escaped_class}</b> ({len(methods)} methods)</summary>\n\n")
                 md_file.write("| Method | Signature |\n")
                 md_file.write("|--------|----------|\n")
                 for method_name, sig in sorted(methods, key=lambda x: x[0])[:50]:  # Limit to 50 methods per class
@@ -990,7 +1025,7 @@ class CppGenerator:
                     # Truncate very long signatures
                     if len(safe_sig) > 100:
                         safe_sig = safe_sig[:97] + "..."
-                    md_file.write(f"| `{method_name}` | `{safe_sig}` |\n")
+                    md_file.write(f"| {self._md_code_span(method_name)} | {self._md_code_span(safe_sig)} |\n")
                 if len(methods) > 50:
                     md_file.write(f"| ... | *{len(methods) - 50} more methods* |\n")
                 md_file.write("\n</details>\n\n")
@@ -1012,7 +1047,7 @@ class CppGenerator:
                 safe_sig = sig.replace('|', '\\|') if sig else ''
                 if len(safe_sig) > 100:
                     safe_sig = safe_sig[:97] + "..."
-                md_file.write(f"| `{name}` | `{safe_sig}` |\n")
+                md_file.write(f"| {self._md_code_span(name)} | {self._md_code_span(safe_sig)} |\n")
             
             if len(standalone_functions) > 200:
                 md_file.write(f"| ... | *{len(standalone_functions) - 200} more functions* |\n")

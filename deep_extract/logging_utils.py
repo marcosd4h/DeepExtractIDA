@@ -312,8 +312,12 @@ def _cached_getseg(ea: int) -> Optional[Any]:
         if ida_segment is None:
             return None
         
-        # Perform lookup and cache result
-        result = ida_segment.getseg(ea)
+        # Perform lookup via ida_compat (non-deprecated SegInfo on IDA 9.4+)
+        try:
+            from . import ida_compat
+            result = ida_compat.get_segment_info(ea)
+        except Exception:
+            result = None
         
         # Implement LRU-like eviction when cache grows too large
         if len(_getseg_cache) >= CACHE_MAX_SIZE:

@@ -32,6 +32,7 @@ import idc
 
 # Local imports
 from . import constants
+from . import ida_compat
 from .logging_utils import debug_print, safe_decode, _cached_getseg, _cached_is_loaded
 
 # Import pefile with graceful fallback and bundled support
@@ -74,20 +75,31 @@ def get_extended_function_signature(ea: int) -> str:
     return _get_ext_sig(ea)
 
 
-def extract_imports() -> List[Dict[str, Any]]:
+def extract_imports(pe_object: Any = None) -> List[Dict[str, Any]]:
     """
     Extracts all imported functions from the binary's import address table (IAT).
 
-    It iterates through each imported module (DLL) and enumerates all functions
-    imported from it, returning a structured list of modules and their functions.
-    Includes API-set resolution and improved function name cleaning.
-    :return: A list of dictionaries, where each dictionary represents an imported
-             module and contains a list of its imported functions with both raw
-             and resolved module names.
+    When *pe_object* is supplied, preserves exact PE import module extensions
+    (e.g. ``ntoskrnl.exe``, ``WMILIB.SYS``) rather than blindly appending ``.dll``.
     """
     debug_print("TRACE - Starting: extract_imports")
     start_time = time.time()
     imports = []
+
+    # Build stem -> exact PE filename map from pefile when available
+    pe_mod_name_map: Dict[str, str] = {}
+    if pe_object is not None:
+        try:
+            for attr in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
+                for entry in (getattr(pe_object, attr, None) or []):
+                    dll_raw = getattr(entry, "dll", None)
+                    if dll_raw:
+                        dll_str = safe_decode(dll_raw) if isinstance(dll_raw, bytes) else str(dll_raw)
+                        stem = os.path.splitext(dll_str)[0].lower()
+                        pe_mod_name_map.setdefault(stem, dll_str)
+        except Exception:
+            pass
+
     try:
         nimps = ida_nalt.get_import_module_qty()
         debug_print(f"Found {nimps} import modules")
@@ -100,19 +112,20 @@ def extract_imports() -> List[Dict[str, Any]]:
             if isinstance(module_name, bytes):
                 module_name = safe_decode(module_name)
 
-            # Store the original (raw) module name BEFORE any modification
+            # Prefer exact PE filename (preserving .exe/.sys/.drv) when available
+            exact_pe_name = pe_mod_name_map.get(os.path.splitext(module_name)[0].lower())
+            if exact_pe_name:
+                module_name = exact_pe_name
+            elif not any(module_name.lower().endswith(ext) for ext in constants._VALID_MODULE_EXTENSIONS):
+                module_name += ".dll"
+
             raw_module_name = module_name
 
-            # Ensure module name ends with a valid PE extension.
-            # Windows imports can come from .dll, .drv, .sys, or .exe modules.
-            if not any(module_name.lower().endswith(ext) for ext in constants._VALID_MODULE_EXTENSIONS):
-                module_name += ".dll"
-            
             # Resolve API-set DLLs to actual implementing DLLs
             resolved_module_name = constants.resolve_apiset(module_name)
-            
-            # Determine if this is an API-set module
-            is_api_set = resolved_module_name != raw_module_name
+
+            # Accurate API-set flag: true only when API-set resolution actually mapped to another DLL
+            is_api_set = resolved_module_name.lower() != raw_module_name.lower()
 
             module_imports = []
             debug_print(f"Processing import module: {raw_module_name}" + 
@@ -161,7 +174,7 @@ def extract_imports() -> List[Dict[str, Any]]:
                 raw_name_demangled = safe_decode(short_demangled_name) if short_demangled_name else cleaned_name
                 import_info = {
                     "address": f"0x{ea:X}",
-                    "mangled_name": cleaned_name,
+                    "mangled_name": name_str,
                     "raw_name": raw_name_demangled,
                     "raw_name_mangled": name_str,
                     "function_name": safe_decode(short_demangled_name),
@@ -211,6 +224,11 @@ def extract_exports() -> List[Dict[str, Any]]:
     try:
         for i, entry_data in enumerate(idautils.Entries()):
             index, ordinal, ea, name = entry_data
+
+            # IDA's idautils.Entries() includes PE AddressOfEntryPoint with ordinal == ea.
+            # Skip synthetic entry-point rows so exportless EXEs/SYS report 0 exports.
+            if ordinal == ea:
+                continue
 
             if not name:
                 name = ida_name.get_name(ea)
@@ -365,7 +383,7 @@ def extract_all_entry_points() -> List[Dict[str, Any]]:
                             continue
                         
                         entry_name = ida_entry.get_entry_name(entry_ordinal)
-                        func = ida_funcs.get_func(entry_ea)
+                        func = ida_compat.get_func_info(entry_ea)
                         
                         if func:
                             func_name = ida_funcs.get_func_name(func.start_ea)
@@ -459,7 +477,7 @@ def extract_all_entry_points_with_methods():
             return
 
         # Ensure function is defined
-        if not ida_funcs.get_func(entry_ea):
+        if ida_compat.get_func_start(entry_ea) == ida_idaapi.BADADDR:
             try:
                 ida_funcs.add_func(entry_ea)
                 ida_auto.plan_and_wait(entry_ea)
@@ -697,10 +715,14 @@ def extract_pe_metadata(pe):
                 metadata["load_config"] = {
                     "present": True,
                     "size": load_config.Size if hasattr(load_config, 'Size') else None,
+                    "security_cookie": f"0x{load_config.SecurityCookie:X}" if getattr(load_config, 'SecurityCookie', 0) else None,
                     "se_handler_table": f"0x{load_config.SEHandlerTable:X}" if hasattr(load_config, 'SEHandlerTable') else None,
                     "se_handler_count": load_config.SEHandlerCount if hasattr(load_config, 'SEHandlerCount') else None,
                     "guard_cf_check_function": f"0x{load_config.GuardCFCheckFunctionPointer:X}" if hasattr(load_config, 'GuardCFCheckFunctionPointer') else None,
                     "guard_cf_dispatch": f"0x{load_config.GuardCFDispatchFunctionPointer:X}" if hasattr(load_config, 'GuardCFDispatchFunctionPointer') else None,
+                    "guard_xfg_check_function": f"0x{load_config.GuardXFGCheckFunctionPointer:X}" if getattr(load_config, 'GuardXFGCheckFunctionPointer', 0) else None,
+                    "guard_xfg_dispatch": f"0x{load_config.GuardXFGDispatchFunctionPointer:X}" if getattr(load_config, 'GuardXFGDispatchFunctionPointer', 0) else None,
+                    "guard_xfg_table_dispatch": f"0x{load_config.GuardXFGTableDispatchFunctionPointer:X}" if getattr(load_config, 'GuardXFGTableDispatchFunctionPointer', 0) else None,
                     "guard_flags": f"0x{load_config.GuardFlags:X}" if hasattr(load_config, 'GuardFlags') else None
                 }
                 
@@ -1072,6 +1094,8 @@ def _extract_detailed_rich_header(pe):
                         rich_header_info["total_objects"] = total_objects
                         rich_header_info["unique_tools"] = len(unique_tools)
                         rich_header_info["valid"] = True
+                        # Clear any prior pefile fallback error messages once manual parsing succeeds
+                        rich_header_info["errors"] = []
                 
                 # Copy any errors/warnings from manual parsing
                 if manual_rich.get("errors"):
@@ -1209,9 +1233,11 @@ def _parse_rich_header_manually(pe):
             
             rich_info["valid"] = True
             
-            # Try to find DanS signature (start of Rich header)
-            dans_signature = b'DanS'
-            dans_pos = pe_data.rfind(dans_signature, 0, rich_pos)
+            # DanS (0x536E6144) in the PE Rich header is XOR-encrypted with the checksum key
+            encrypted_dans = struct.pack('<I', 0x536E6144 ^ checksum)
+            dans_pos = pe_data.rfind(encrypted_dans, 0, rich_pos)
+            if dans_pos == -1:
+                dans_pos = pe_data.rfind(b'DanS', 0, rich_pos)
             
             if dans_pos != -1:
                 rich_info["dans_offset"] = dans_pos
@@ -1370,7 +1396,7 @@ def _extract_single_tls_callback_metadata(callback_ea, index):
         # Get segment information
         seg = _cached_getseg(callback_ea)
         if seg:
-            callback_info["segment_name"] = ida_segment.get_segm_name(seg)
+            callback_info["segment_name"] = seg.name
             callback_info["segment_permissions"] = {
                 "read": bool(seg.perm & ida_segment.SEGPERM_READ),
                 "write": bool(seg.perm & ida_segment.SEGPERM_WRITE),
@@ -1378,10 +1404,10 @@ def _extract_single_tls_callback_metadata(callback_ea, index):
             }
         
         # Ensure IDA recognizes this as a function
-        func = ida_funcs.get_func(callback_ea)
+        func = ida_compat.get_func_info(callback_ea)
         if not func:
             if ida_funcs.add_func(callback_ea):
-                func = ida_funcs.get_func(callback_ea)
+                func = ida_compat.get_func_info(callback_ea)
         
         if func:
             callback_info["is_function"] = True
@@ -1729,4 +1755,124 @@ def _validate_entry_point_address(entry_ea: int) -> bool:
         return True
     except Exception:
         return False
+
+
+def _read_load_config_from_idb(ida_base: int) -> Dict[str, Optional[int]]:
+    """Fallback PE Load Config reader directly from IDB-mapped PE headers when pefile is absent."""
+    result: Dict[str, Optional[int]] = {
+        "security_cookie": None,
+        "guard_cf_check_function_pointer": None,
+        "guard_cf_dispatch_function_pointer": None,
+        "guard_xfg_check_function_pointer": None,
+        "guard_xfg_dispatch_function_pointer": None,
+        "guard_xfg_table_dispatch_function_pointer": None,
+    }
+    try:
+        dos = ida_bytes.get_bytes(ida_base, 0x40)
+        if not dos or len(dos) < 0x40 or dos[:2] != b"MZ":
+            return result
+        e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
+        nt = ida_bytes.get_bytes(ida_base + e_lfanew, 0x110)
+        if not nt or len(nt) < 0x80 or nt[:4] != b"PE\x00\x00":
+            return result
+        opt_off = 24
+        magic = struct.unpack_from("<H", nt, opt_off)[0]
+        if magic == 0x20B:  # PE32+
+            pe_base = struct.unpack_from("<Q", nt, opt_off + 24)[0]
+            dd_off = opt_off + 112
+            ptr_fmt, ptr_sz = "<Q", 8
+            field_offs = {
+                "security_cookie": 0x58,
+                "guard_cf_check_function_pointer": 0x70,
+                "guard_cf_dispatch_function_pointer": 0x78,
+                "guard_xfg_check_function_pointer": 0x118,
+                "guard_xfg_dispatch_function_pointer": 0x120,
+                "guard_xfg_table_dispatch_function_pointer": 0x128,
+            }
+        elif magic == 0x10B:  # PE32
+            pe_base = struct.unpack_from("<I", nt, opt_off + 28)[0]
+            dd_off = opt_off + 96
+            ptr_fmt, ptr_sz = "<I", 4
+            field_offs = {
+                "security_cookie": 0x3C,
+                "guard_cf_check_function_pointer": 0x48,
+                "guard_cf_dispatch_function_pointer": 0x4C,
+                "guard_xfg_check_function_pointer": 0xAC,
+                "guard_xfg_dispatch_function_pointer": 0xB0,
+                "guard_xfg_table_dispatch_function_pointer": 0xB4,
+            }
+        else:
+            return result
+
+        # Data Directory index 10 = IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG
+        lc_dd_off = dd_off + 10 * 8
+        if len(nt) < lc_dd_off + 8:
+            return result
+        lc_rva, lc_dir_size = struct.unpack_from("<II", nt, lc_dd_off)
+        if lc_rva == 0:
+            return result
+        lc_ea = ida_base + lc_rva
+        lc_hdr = ida_bytes.get_bytes(lc_ea, 4)
+        if not lc_hdr or len(lc_hdr) < 4:
+            return result
+        lc_struct_size = struct.unpack_from("<I", lc_hdr, 0)[0]
+        read_size = min(max(lc_struct_size, lc_dir_size), 0x200)
+        lc_bytes = ida_bytes.get_bytes(lc_ea, read_size)
+        if not lc_bytes:
+            return result
+        for key, off in field_offs.items():
+            if off + ptr_sz <= len(lc_bytes) and off + ptr_sz <= lc_struct_size:
+                raw_va = struct.unpack_from(ptr_fmt, lc_bytes, off)[0]
+                if raw_va:
+                    result[key] = int((raw_va - pe_base) + ida_base)
+    except Exception as e:
+        debug_print(f"TRACE - IDB LoadConfig fallback read failed: {e}")
+    return result
+
+
+def extract_load_config_security_pointers(pe_object: Any = None) -> Dict[str, Optional[int]]:
+    """Extract rebased PE Load Config security pointer VAs unconditionally.
+
+    Decoupled from ``--no-pe-metadata`` so GS cookie and CFG/XFG structural
+    detectors always have authoritative PE Load Config addresses, falling back
+    to reading the IDB-mapped PE headers directly when ``pefile`` is unavailable.
+    """
+    ida_base = ida_nalt.get_imagebase()
+    result: Dict[str, Optional[int]] = {
+        "security_cookie": None,
+        "guard_cf_check_function_pointer": None,
+        "guard_cf_dispatch_function_pointer": None,
+        "guard_xfg_check_function_pointer": None,
+        "guard_xfg_dispatch_function_pointer": None,
+        "guard_xfg_table_dispatch_function_pointer": None,
+    }
+    if pe_object is not None:
+        try:
+            lc_entry = getattr(pe_object, "DIRECTORY_ENTRY_LOAD_CONFIG", None)
+            if lc_entry is None and hasattr(pe_object, "parse_data_directories") and pefile is not None:
+                pe_object.parse_data_directories(
+                    directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG"]]
+                )
+                lc_entry = getattr(pe_object, "DIRECTORY_ENTRY_LOAD_CONFIG", None)
+            if lc_entry is not None and hasattr(lc_entry, "struct"):
+                pe_base = int(pe_object.OPTIONAL_HEADER.ImageBase)
+                st = lc_entry.struct
+                mapping = (
+                    ("security_cookie", "SecurityCookie"),
+                    ("guard_cf_check_function_pointer", "GuardCFCheckFunctionPointer"),
+                    ("guard_cf_dispatch_function_pointer", "GuardCFDispatchFunctionPointer"),
+                    ("guard_xfg_check_function_pointer", "GuardXFGCheckFunctionPointer"),
+                    ("guard_xfg_dispatch_function_pointer", "GuardXFGDispatchFunctionPointer"),
+                    ("guard_xfg_table_dispatch_function_pointer", "GuardXFGTableDispatchFunctionPointer"),
+                )
+                for key, attr in mapping:
+                    raw_va = int(getattr(st, attr, 0) or 0)
+                    if raw_va:
+                        result[key] = int((raw_va - pe_base) + ida_base)
+                return result
+        except Exception as e:
+            debug_print(f"TRACE - pefile LoadConfig security pointer read failed: {e}")
+
+    return _read_load_config_from_idb(ida_base)
+
 

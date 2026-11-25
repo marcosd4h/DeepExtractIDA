@@ -28,6 +28,7 @@ except ImportError:
     import idaapi as ida_allins
 
 from . import constants
+from . import ida_compat
 from .logging_utils import debug_print, _cached_getseg
 
 
@@ -89,7 +90,7 @@ def analyze_function_summary(func_ea: int, max_depth: int = 1) -> FunctionSummar
     summary = FunctionSummary(function_ea=func_ea, analysis_depth=max_depth)
     
     try:
-        func = ida_funcs.get_func(func_ea)
+        func = ida_compat.get_func_info(func_ea)
         if not func:
             summary.is_complete = False
             summary.analysis_warnings.append("function_not_found")
@@ -99,7 +100,7 @@ def analyze_function_summary(func_ea: int, max_depth: int = 1) -> FunctionSummar
         register_sources = {}  # reg_name -> (source_type, source_value)
         
         # Analyze each instruction in the function
-        for ea in idautils.FuncItems(func.start_ea):
+        for ea in ida_compat.iter_func_items(func.start_ea):
             insn = ida_ua.insn_t()
             if not ida_ua.decode_insn(insn, ea):
                 continue
@@ -218,7 +219,7 @@ def resolve_indirect_call_interprocedural(
     
     try:
         # Get the function containing this call
-        caller_func = ida_funcs.get_func(call_ea)
+        caller_func = ida_compat.get_func_info(call_ea)
         if not caller_func:
             analysis_info['warnings'].append('caller_function_not_found')
             return resolved_targets, 0.0, analysis_info
@@ -357,13 +358,13 @@ def _estimate_parameter_index(insn: ida_ua.insn_t, operand: ida_ua.op_t) -> int:
     return -1
 
 
-def _analyze_callees_recursively(summary: FunctionSummary, func: ida_funcs.func_t, remaining_depth: int):
+def _analyze_callees_recursively(summary: FunctionSummary, func: Any, remaining_depth: int):
     """Recursively analyze callees to build richer summaries."""
     if remaining_depth <= 0:
         return
     
     callee_count = 0
-    for ea in idautils.FuncItems(func.start_ea):
+    for ea in ida_compat.iter_func_items(func.start_ea):
         if callee_count >= INTERPROCEDURAL_MAX_CALLEES:
             summary.analysis_warnings.append('max_callees_reached')
             break
@@ -371,10 +372,10 @@ def _analyze_callees_recursively(summary: FunctionSummary, func: ida_funcs.func_
         # Find call instructions
         for xref in idautils.XrefsFrom(ea, 0):
             if xref.type in [ida_xref.fl_CF, ida_xref.fl_CN]:  # Call flow
-                callee_func = ida_funcs.get_func(xref.to)
-                if callee_func:
+                callee_start = ida_compat.get_func_start(xref.to)
+                if callee_start != ida_idaapi.BADADDR:
                     callee_summary = analyze_function_summary(
-                        callee_func.start_ea,
+                        callee_start,
                         max_depth=remaining_depth - 1
                     )
                     callee_count += 1
@@ -409,20 +410,35 @@ def _trace_parameter_to_callers(func_ea: int, param_idx: int, max_depth: int) ->
 
 
 def _find_function_pointers_written_to_global(global_addr: int, max_depth: int) -> List[int]:
-    """Find all function pointers written to a global variable."""
+    """Find function pointers written to a global variable (x86 imm and x64 reg/LEA)."""
     targets = []
-    
-    # Find all writes to this global
+    seen = set()
+
     for xref in idautils.DataRefsTo(global_addr):
-        # Check if this is a write operation
         insn = ida_ua.insn_t()
-        if ida_ua.decode_insn(insn, xref):
-            # Look for mov [global], value patterns
-            if insn.itype == ida_allins.NN_mov and insn.Op2.type == ida_ua.o_imm:
-                value = insn.Op2.value
-                if _is_valid_function_target(value):
-                    targets.append(value)
-    
+        if not ida_ua.decode_insn(insn, xref):
+            continue
+        if insn.itype != ida_allins.NN_mov:
+            continue
+        value = None
+        if insn.Op2.type == ida_ua.o_imm:
+            value = insn.Op2.value
+        elif insn.Op2.type == ida_ua.o_reg:
+            try:
+                import ida_regfinder
+                rvi = ida_regfinder.reg_value_info_t()
+                if ida_compat.find_reg_value_info(rvi, xref, insn.Op2.reg):
+                    value = ida_compat.rvi_get_num(rvi)
+            except Exception:
+                value = None
+            if value is None and ida_compat.is_x86_family():
+                reg_name = ida_idp.get_reg_name(insn.Op2.reg, insn.Op2.dtype) or ""
+                if reg_name:
+                    value = _track_register_value_at_call(xref, reg_name)
+        if value is not None and value not in seen and _is_valid_function_target(value):
+            seen.add(value)
+            targets.append(int(value))
+
     return targets
 
 
@@ -456,7 +472,7 @@ def _track_register_value_at_call(call_ea: int, reg_name: str, max_depth: int = 
     tracked_reg = reg_name.lower()
     transform_ops: List[Tuple[str, int]] = []
     # Compute lower search bound: function start or a safe fallback
-    func = ida_funcs.get_func(call_ea)
+    func = ida_compat.get_func_info(call_ea)
     minea = func.start_ea if func else 0
 
     for _ in range(max_depth):
@@ -520,7 +536,7 @@ def _track_stack_argument(call_ea: int, stack_offset: int, max_depth: int = 40) 
     """Track stack argument written to [rsp+offset] or [rbp+offset]."""
     current_ea = call_ea
     # Compute lower search bound: function start or a safe fallback
-    func = ida_funcs.get_func(call_ea)
+    func = ida_compat.get_func_info(call_ea)
     minea = func.start_ea if func else 0
     for _ in range(max_depth):
         current_ea = ida_bytes.prev_head(current_ea, minea)
@@ -555,7 +571,7 @@ def _track_pushed_arguments(call_ea: int, param_idx: int, max_depth: int = 40) -
     current_ea = call_ea
     pushed_values: List[Optional[int]] = []
     # Compute lower search bound: function start or a safe fallback
-    func = ida_funcs.get_func(call_ea)
+    func = ida_compat.get_func_info(call_ea)
     minea = func.start_ea if func else 0
 
     for _ in range(max_depth):
