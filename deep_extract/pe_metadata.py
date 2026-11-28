@@ -11,11 +11,11 @@ import os
 import struct
 import time
 import traceback
+import zlib
 from datetime import datetime
 from typing import Dict, List, Optional, Any, Tuple
 
 # Third-party imports (IDA Pro)
-import ida_auto
 import ida_bytes
 import ida_entry
 import ida_funcs
@@ -24,6 +24,10 @@ import ida_idaapi
 import ida_loader
 import ida_name
 import ida_nalt
+try:
+    import ida_netnode
+except ImportError:
+    ida_netnode = None  # type: ignore[assignment]
 import ida_segment
 import ida_ua
 import idaapi
@@ -480,7 +484,7 @@ def extract_all_entry_points_with_methods():
         if ida_compat.get_func_start(entry_ea) == ida_idaapi.BADADDR:
             try:
                 ida_funcs.add_func(entry_ea)
-                ida_auto.plan_and_wait(entry_ea)
+                ida_compat.plan_and_wait(entry_ea)
             except Exception as func_err:
                 debug_print(f"WARNING - Could not auto-create function at 0x{entry_ea:X}: {func_err}")
 
@@ -659,9 +663,23 @@ def extract_pe_metadata(pe):
         "time_date_stamp_str": None,
         "dll_characteristics": {},
         "security_features": {},
-        "exception_info": {}
+        "exception_info": {},
+        "pe_image_base": None,
+        "ida_image_base": None,
+        "pe_header_blob": None,
+        "data_directories": None,
     }
     try:
+        # Schema v4 PE header, image bases, and full DataDirectory[0..15]
+        try:
+            hdr_info = extract_pe_header_info(pe)
+            metadata["pe_image_base"] = hdr_info.get("pe_image_base")
+            metadata["ida_image_base"] = hdr_info.get("ida_image_base")
+            metadata["pe_header_blob"] = hdr_info.get("pe_header_blob")
+            metadata["data_directories"] = hdr_info.get("data_directories")
+        except Exception as e:
+            debug_print(f"WARNING - Failed to extract v4 PE header info: {str(e)}")
+
         # Extract DllCharacteristics (security and loader flags)
         if hasattr(pe, 'OPTIONAL_HEADER') and hasattr(pe.OPTIONAL_HEADER, 'DllCharacteristics'):
             dll_char = pe.OPTIONAL_HEADER.DllCharacteristics
@@ -824,7 +842,8 @@ def extract_advanced_pe_info(pe: Any, has_decompiler: bool, force_reanalyze: boo
     start_time = time.time()
     advanced_info = {
         "rich_header": {},
-        "tls_callbacks": []
+        "tls_callbacks": [],
+        "tls_directory": {"present": False},
     }
     try:
         # Added Rich Header extraction
@@ -834,6 +853,13 @@ def extract_advanced_pe_info(pe: Any, has_decompiler: bool, force_reanalyze: boo
                 advanced_info['rich_header'] = rich_header_info
         except Exception as e:
             debug_print(f"Failed to extract Rich Header: {str(e)}")
+
+        # Static TLS Directory metadata (populated even when AddressOfCallBacks == 0)
+        try:
+            advanced_info['tls_directory'] = extract_tls_directory_metadata(pe)
+        except Exception as e:
+            debug_print(f"Failed to extract TLS directory metadata: {str(e)}")
+            advanced_info['tls_directory'] = {"present": False}
 
         # TLS Callbacks extraction
         try:
@@ -1604,6 +1630,8 @@ def extract_runtime_info(pe):
         # Extract Delay-Load Imports
         if hasattr(pe, 'DIRECTORY_ENTRY_DELAY_IMPORT'):
             debug_print("Found Delay-Load Import Directory.")
+            pe_image_base = int(pe.OPTIONAL_HEADER.ImageBase)
+            ida_image_base = int(ida_nalt.get_imagebase())
             for dll in pe.DIRECTORY_ENTRY_DELAY_IMPORT:
                 raw_module_name = safe_decode(dll.dll)
                 resolved_module_name = constants.resolve_apiset(raw_module_name)
@@ -1631,8 +1659,15 @@ def extract_runtime_info(pe):
                     if not long_demangled_name:
                         long_demangled_name = name_str
                     
+                    raw_imp_addr = getattr(imp, "address", None)
+                    if raw_imp_addr:
+                        slot_ea = (int(raw_imp_addr) - pe_image_base) + ida_image_base
+                        addr_hex = f"0x{slot_ea:X}"
+                    else:
+                        addr_hex = None
+
                     import_info = {
-                        "address": None,  # Delay-load imports don't have fixed addresses until loaded
+                        "address": addr_hex,
                         "mangled_name": name_str,
                         "function_name": safe_decode(short_demangled_name),
                         "function_signature_extended": safe_decode(long_demangled_name),
@@ -1757,8 +1792,634 @@ def _validate_entry_point_address(entry_ea: int) -> bool:
         return False
 
 
+_PE_DATA_DIRECTORY_NAMES: Tuple[str, ...] = (
+    "IMAGE_DIRECTORY_ENTRY_EXPORT",
+    "IMAGE_DIRECTORY_ENTRY_IMPORT",
+    "IMAGE_DIRECTORY_ENTRY_RESOURCE",
+    "IMAGE_DIRECTORY_ENTRY_EXCEPTION",
+    "IMAGE_DIRECTORY_ENTRY_SECURITY",
+    "IMAGE_DIRECTORY_ENTRY_BASERELOC",
+    "IMAGE_DIRECTORY_ENTRY_DEBUG",
+    "IMAGE_DIRECTORY_ENTRY_COPYRIGHT",
+    "IMAGE_DIRECTORY_ENTRY_GLOBALPTR",
+    "IMAGE_DIRECTORY_ENTRY_TLS",
+    "IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG",
+    "IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT",
+    "IMAGE_DIRECTORY_ENTRY_IAT",
+    "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT",
+    "IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR",
+    "IMAGE_DIRECTORY_ENTRY_RESERVED",
+)
+
+
+def _to_sqlite_int64(val: Optional[int]) -> Optional[int]:
+    """Convert an unsigned 64-bit EA/base into SQLite signed int64 without OverflowError."""
+    if val is None:
+        return None
+    iv = int(val)
+    if iv > 0x7FFFFFFFFFFFFFFF:
+        return (iv & 0xFFFFFFFFFFFFFFFF) - (1 << 64)
+    return iv
+
+
+def _first_segment_rva(ida_base: int) -> Optional[int]:
+    """Return the lowest positive RVA among IDA segments above *ida_base*, or None."""
+    min_rva: Optional[int] = None
+    try:
+        for seg in ida_compat.iter_segments():
+            if seg.start_ea > ida_base:
+                rva = int(seg.start_ea - ida_base)
+                if min_rva is None or rva < min_rva:
+                    min_rva = rva
+    except Exception:
+        pass
+    return min_rva
+
+
+def _parse_pe_header_bytes(
+    header_bytes: Optional[bytes],
+    ida_image_base: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Parse raw PE header bytes (MZ + NT/Optional + DataDirectory[0..15]).
+
+    Pure-Python parser used both for bare-.i64 fallback headers and for
+    normalizing reconstructed `$ PE header` netnode headers.
+    """
+    if not header_bytes or len(header_bytes) < 0x40 or header_bytes[:2] != b"MZ":
+        return None
+    e_lfanew = struct.unpack_from("<I", header_bytes, 0x3C)[0]
+    if e_lfanew < 0x40 or e_lfanew + 26 > len(header_bytes):
+        return None
+    if header_bytes[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        return None
+
+    machine = struct.unpack_from("<H", header_bytes, e_lfanew + 4)[0]
+    opt_off = e_lfanew + 24
+    magic = struct.unpack_from("<H", header_bytes, opt_off)[0]
+    if magic == 0x20B:  # PE32+
+        is_64bit = True
+        if opt_off + 112 > len(header_bytes):
+            return None
+        pe_image_base = struct.unpack_from("<Q", header_bytes, opt_off + 24)[0]
+        subsystem = struct.unpack_from("<H", header_bytes, opt_off + 68)[0]
+        num_rva = struct.unpack_from("<I", header_bytes, opt_off + 108)[0]
+        dd_off = opt_off + 112
+    elif magic == 0x10B:  # PE32
+        is_64bit = False
+        if opt_off + 96 > len(header_bytes):
+            return None
+        pe_image_base = struct.unpack_from("<I", header_bytes, opt_off + 28)[0]
+        subsystem = struct.unpack_from("<H", header_bytes, opt_off + 68)[0]
+        num_rva = struct.unpack_from("<I", header_bytes, opt_off + 92)[0]
+        dd_off = opt_off + 96
+    else:
+        return None
+
+    dir_count = min(int(num_rva), 16)
+    directories: List[Dict[str, Any]] = []
+    for idx in range(16):
+        entry_off = dd_off + idx * 8
+        if idx < dir_count and entry_off + 8 <= len(header_bytes):
+            rva, sz = struct.unpack_from("<II", header_bytes, entry_off)
+        else:
+            rva, sz = 0, 0
+        directories.append({
+            "index": idx,
+            "name": _PE_DATA_DIRECTORY_NAMES[idx],
+            "rva": int(rva),
+            "size": int(sz),
+        })
+
+    return {
+        "pe_image_base": int(pe_image_base),
+        "ida_image_base": int(ida_image_base) if ida_image_base is not None else None,
+        "machine": int(machine),
+        "subsystem": int(subsystem),
+        "magic": int(magic),
+        "is_64bit": is_64bit,
+        "data_directories": {
+            "machine": int(machine),
+            "machine_hex": f"0x{int(machine):04X}",
+            "subsystem": int(subsystem),
+            "magic": f"0x{int(magic):X}",
+            "pe_image_base": f"0x{int(pe_image_base):X}",
+            "ida_image_base": f"0x{int(ida_image_base):X}" if ida_image_base is not None else None,
+            "directories": directories,
+        },
+    }
+
+
+def _get_pe_header_bytes_from_idb(ida_base: int) -> Optional[bytes]:
+    """Recover PE header bytes from an IDB even when the HEADER segment is unloaded.
+
+    1. First attempts ``ida_bytes.get_bytes(ida_base, ...)`` when loaded at
+       *ida_base* and validates both ``MZ`` and ``PE\\x00\\x00`` signatures.
+    2. Otherwise falls back to ``ida_netnode.netnode("$ PE header").valobj()``,
+       expanding IDA's 248-byte packed ``peheader_t`` struct for PE32+ binaries
+       into a standard 264-byte ``IMAGE_NT_HEADERS64`` and synthesizing a minimal
+       DOS stub + section table capped at ``min(0x1000, first_seg_rva)``.
+    """
+    try:
+        first_rva = _first_segment_rva(ida_base)
+        header_cap = min(0x1000, first_rva) if (first_rva and first_rva >= 0x200) else 0x1000
+
+        # Step 1: Try reading loaded PE header directly from IDB memory
+        is_loaded_fn = getattr(ida_bytes, "is_loaded", None)
+        base_loaded = True if not callable(is_loaded_fn) else bool(is_loaded_fn(ida_base))
+        if base_loaded:
+            raw = ida_bytes.get_bytes(ida_base, header_cap)
+            if not raw:
+                raw = ida_bytes.get_bytes(ida_base, min(0x400, header_cap))
+            if raw and len(raw) >= 0x40 and raw[:2] == b"MZ":
+                e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+                if 0x40 <= e_lfanew and e_lfanew + 26 <= len(raw):
+                    if raw[e_lfanew : e_lfanew + 4] == b"PE\x00\x00":
+                        if e_lfanew + 88 <= len(raw):
+                            size_of_headers = struct.unpack_from("<I", raw, e_lfanew + 84)[0]
+                            if e_lfanew + 0xF8 <= size_of_headers < len(raw):
+                                return bytes(raw[:size_of_headers])
+                        return bytes(raw)
+
+        # Step 2: Fallback to IDA's `$ PE header` netnode
+        if ida_netnode is None or not hasattr(ida_netnode, "netnode"):
+            return None
+        node = ida_netnode.netnode("$ PE header")
+        val = node.valobj() if hasattr(node, "valobj") else None
+        if not val or not isinstance(val, (bytes, bytearray)):
+            return None
+        val = bytes(val)
+
+        # Case 2a: Netnode already holds a complete MZ+PE header
+        if len(val) >= 0x40 and val[:2] == b"MZ":
+            e_lfanew = struct.unpack_from("<I", val, 0x3C)[0]
+            if 0x40 <= e_lfanew and e_lfanew + 26 <= len(val) and val[e_lfanew : e_lfanew + 4] == b"PE\x00\x00":
+                return val[:header_cap]
+
+        # Case 2b: Netnode holds IDA's peheader_t C struct (PE\0\0 + COFF + OptionalHeader)
+        has_pe_sig = len(val) >= 26 and val[:4] == b"PE\x00\x00"
+        has_opt_magic = len(val) >= 26 and struct.unpack_from("<H", val, 24)[0] in (0x10B, 0x20B)
+        if not (has_pe_sig or has_opt_magic):
+            return None
+
+        nt_raw = val if has_pe_sig else (b"PE\x00\x00" + val[4:])
+        magic = struct.unpack_from("<H", nt_raw, 24)[0]
+
+        # IDA's peheader_t stores PE32+ headers in a 248-byte struct where
+        # SizeOfStackReserve/Commit and SizeOfHeapReserve/Commit at offsets
+        # 96..112 are 4 x uint32 instead of 4 x uint64 (shifting DataDirectory
+        # left by 16 bytes to offset 120). Expand back to standard 264-byte
+        # IMAGE_NT_HEADERS64 so standard PE parsers read exact DataDirectory RVAs.
+        if magic == 0x20B and len(nt_raw) == 248:
+            sr, sc, hr, hc = struct.unpack_from("<IIII", nt_raw, 96)
+            nt_bytes = bytearray(
+                nt_raw[:96]
+                + struct.pack("<QQQQ", sr, sc, hr, hc)
+                + nt_raw[112:248]
+            )
+            struct.pack_into("<H", nt_bytes, 20, 0xF0)  # SizeOfOptionalHeader = 240
+        else:
+            nt_bytes = bytearray(nt_raw)
+
+        e_lfanew = 0x80
+        dos_stub = bytearray(e_lfanew)
+        dos_stub[0:2] = b"MZ"
+        struct.pack_into("<I", dos_stub, 0x3C, e_lfanew)
+
+        opt_hdr_size = struct.unpack_from("<H", nt_bytes, 20)[0]
+        if opt_hdr_size == 0:
+            opt_hdr_size = 0xF0 if magic == 0x20B else 0xE0
+            struct.pack_into("<H", nt_bytes, 20, opt_hdr_size)
+
+        # Synthesize IMAGE_SECTION_HEADER entries from ida_compat.iter_segments()
+        # when the netnode payload contains only the NT headers.
+        sec_headers: List[bytes] = []
+        if len(nt_bytes) <= 24 + opt_hdr_size:
+            seg_abssym = getattr(ida_segment, "SEG_ABSSYM", 10)
+            segperm_read = getattr(ida_segment, "SEGPERM_READ", 4)
+            segperm_write = getattr(ida_segment, "SEGPERM_WRITE", 2)
+            segperm_exec = getattr(ida_segment, "SEGPERM_EXEC", 1)
+            sec_table_off = e_lfanew + len(nt_bytes)
+            try:
+                for seg in ida_compat.iter_segments():
+                    if seg.type == seg_abssym or seg.start_ea <= ida_base:
+                        continue
+                    if sec_table_off + (len(sec_headers) + 1) * 40 > header_cap:
+                        break
+                    rva = int(seg.start_ea - ida_base)
+                    vsize = max(0, int(seg.end_ea - seg.start_ea))
+                    if rva > 0xFFFFFFFF or vsize > 0xFFFFFFFF:
+                        continue
+                    name_bytes = (seg.name or "").encode("ascii", "replace")[:8].ljust(8, b"\x00")
+                    chars = 0
+                    if seg.perm & segperm_read:
+                        chars |= 0x40000000
+                    if seg.perm & segperm_write:
+                        chars |= 0x80000000
+                    if seg.perm & segperm_exec:
+                        chars |= 0x20000000 | 0x00000020
+                    else:
+                        chars |= 0x00000040
+                    sec_hdr = struct.pack(
+                        "<8sIIIIIIHHI",
+                        name_bytes,
+                        vsize,
+                        rva,
+                        vsize,
+                        rva,
+                        0,
+                        0,
+                        0,
+                        0,
+                        chars,
+                    )
+                    sec_headers.append(sec_hdr)
+            except Exception:
+                pass
+            struct.pack_into("<H", nt_bytes, 6, len(sec_headers))
+
+        assembled = bytes(dos_stub) + bytes(nt_bytes) + b"".join(sec_headers)
+        if len(assembled) > header_cap:
+            assembled = assembled[:header_cap]
+        return assembled
+    except Exception as e:
+        debug_print(f"TRACE - _get_pe_header_bytes_from_idb failed: {e}")
+        return None
+
+
+def extract_pe_header_info(
+    pe_object: Any = None,
+    ida_image_base: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Extract Schema v4 PE header blob, image bases, and DataDirectory[0..15].
+
+    Uses *pe_object* when available; falls back to
+    ``_get_pe_header_bytes_from_idb`` (including IDA's ``$ PE header`` netnode)
+    for bare-``.i64`` extraction without the original raw PE file.
+    """
+    ida_base = int(ida_nalt.get_imagebase()) if ida_image_base is None else int(ida_image_base)
+    result: Dict[str, Any] = {
+        "pe_image_base": None,
+        "ida_image_base": ida_base,
+        "pe_header_blob": None,
+        "data_directories": None,
+    }
+
+    if pe_object is not None:
+        try:
+            opt = getattr(pe_object, "OPTIONAL_HEADER", None)
+            fh = getattr(pe_object, "FILE_HEADER", None)
+            pe_base = int(opt.ImageBase) if (opt is not None and hasattr(opt, "ImageBase")) else None
+            result["pe_image_base"] = pe_base
+
+            # Exact raw PE header bytes bounded by SizeOfHeaders and first section RVA
+            raw_pe_data = getattr(pe_object, "__data__", None)
+            if raw_pe_data:
+                pe_bytes = bytes(raw_pe_data)
+                size_of_headers = int(getattr(opt, "SizeOfHeaders", 0) or 0) if opt is not None else 0
+                sections = getattr(pe_object, "sections", None) or []
+                first_sec_rva = min(
+                    (
+                        int(s.VirtualAddress)
+                        for s in sections
+                        if int(getattr(s, "VirtualAddress", 0) or 0) > 0
+                    ),
+                    default=len(pe_bytes),
+                )
+                if size_of_headers > 0:
+                    cap = min(len(pe_bytes), size_of_headers, first_sec_rva)
+                else:
+                    cap = min(len(pe_bytes), first_sec_rva, 0x1000)
+                if cap <= 0:
+                    cap = min(len(pe_bytes), 0x1000)
+                result["pe_header_blob"] = pe_bytes[:cap]
+
+            # Deterministic 16-entry DataDirectory[0..15] + subsystem + machine
+            if opt is not None and fh is not None:
+                machine = int(getattr(fh, "Machine", 0) or 0)
+                subsystem = int(getattr(opt, "Subsystem", 0) or 0)
+                magic = int(getattr(opt, "Magic", 0) or 0)
+                dd_list = getattr(opt, "DATA_DIRECTORY", None) or []
+                directories: List[Dict[str, Any]] = []
+                for idx in range(16):
+                    if idx < len(dd_list):
+                        entry = dd_list[idx]
+                        rva = int(getattr(entry, "VirtualAddress", 0) or 0)
+                        sz = int(getattr(entry, "Size", 0) or 0)
+                    else:
+                        rva, sz = 0, 0
+                    directories.append({
+                        "index": idx,
+                        "name": _PE_DATA_DIRECTORY_NAMES[idx],
+                        "rva": rva,
+                        "size": sz,
+                    })
+                result["data_directories"] = {
+                    "machine": machine,
+                    "machine_hex": f"0x{machine:04X}",
+                    "subsystem": subsystem,
+                    "magic": f"0x{magic:X}",
+                    "pe_image_base": f"0x{pe_base:X}" if pe_base is not None else None,
+                    "ida_image_base": f"0x{ida_base:X}",
+                    "directories": directories,
+                }
+        except Exception as e:
+            debug_print(f"WARNING - Failed extracting PE header info from pefile: {e}")
+
+    # Fallback to IDB / `$ PE header` netnode if pefile was absent or lacked raw header bytes
+    if result["pe_header_blob"] is None or result["data_directories"] is None:
+        hdr_bytes = _get_pe_header_bytes_from_idb(ida_base)
+        if hdr_bytes:
+            if result["pe_header_blob"] is None:
+                result["pe_header_blob"] = hdr_bytes
+            parsed = _parse_pe_header_bytes(hdr_bytes, ida_image_base=ida_base)
+            if parsed:
+                if result["pe_image_base"] is None:
+                    result["pe_image_base"] = parsed["pe_image_base"]
+                if result["data_directories"] is None:
+                    result["data_directories"] = parsed["data_directories"]
+
+    return result
+
+
+def extract_tls_directory_metadata(
+    pe: Any = None,
+    ida_image_base: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Extract full ``IMAGE_TLS_DIRECTORY32/64`` metadata with rebased IDA EAs.
+
+    Populated whenever ``DataDirectory[9]`` / ``DIRECTORY_ENTRY_TLS`` is present,
+    **even when ``AddressOfCallBacks == 0``** (static ``__declspec(thread)`` TLS).
+    When *pe* is ``None``, falls back to reading ``IMAGE_TLS_DIRECTORY`` from the
+    IDB via ``$ PE header`` netnode ``DataDirectory[9]`` or ``_tls_used`` /
+    ``__tls_used`` symbols.
+    """
+    ida_base = int(ida_nalt.get_imagebase()) if ida_image_base is None else int(ida_image_base)
+
+    def _build_tls_dict(
+        *,
+        dir_rva: Optional[int],
+        dir_size: int,
+        pe_base: int,
+        start_raw: int,
+        end_raw: int,
+        addr_index: int,
+        addr_callbacks: int,
+        size_zero_fill: int,
+        characteristics: int,
+    ) -> Dict[str, Any]:
+        def _rebase(va: int) -> Optional[str]:
+            if not va:
+                return None
+            return f"0x{(int(va) - pe_base) + ida_base:X}"
+
+        return {
+            "present": True,
+            "directory_rva": f"0x{int(dir_rva):X}" if dir_rva is not None else None,
+            "directory_size": int(dir_size),
+            "start_address_of_raw_data_ea": _rebase(start_raw),
+            "end_address_of_raw_data_ea": _rebase(end_raw),
+            "address_of_index_ea": _rebase(addr_index),
+            "address_of_callbacks_ea": _rebase(addr_callbacks),
+            "size_of_zero_fill": int(size_zero_fill),
+            "characteristics": f"0x{int(characteristics):08X}",
+        }
+
+    # Primary path: extract from pefile.PE object
+    if pe is not None:
+        try:
+            opt = getattr(pe, "OPTIONAL_HEADER", None)
+            dd_list = getattr(opt, "DATA_DIRECTORY", None) if opt is not None else None
+            tls_dd = dd_list[9] if (dd_list and len(dd_list) > 9) else None
+
+            tls_entry = getattr(pe, "DIRECTORY_ENTRY_TLS", None)
+            if (
+                tls_entry is None
+                and tls_dd is not None
+                and getattr(tls_dd, "VirtualAddress", 0)
+                and hasattr(pe, "parse_data_directories")
+                and pefile is not None
+            ):
+                pe.parse_data_directories(
+                    directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_TLS"]]
+                )
+                tls_entry = getattr(pe, "DIRECTORY_ENTRY_TLS", None)
+
+            if tls_entry is not None and hasattr(tls_entry, "struct") and tls_entry.struct is not None:
+                st = tls_entry.struct
+                pe_base = int(opt.ImageBase) if (opt is not None and hasattr(opt, "ImageBase")) else ida_base
+                dir_rva = int(tls_dd.VirtualAddress) if (tls_dd is not None and getattr(tls_dd, "VirtualAddress", 0)) else None
+                default_sz = 40 if ida_ida.inf_is_64bit() else 24
+                dir_size = int(tls_dd.Size) if (tls_dd is not None and getattr(tls_dd, "Size", 0)) else default_sz
+                return _build_tls_dict(
+                    dir_rva=dir_rva,
+                    dir_size=dir_size,
+                    pe_base=pe_base,
+                    start_raw=int(getattr(st, "StartAddressOfRawData", 0) or 0),
+                    end_raw=int(getattr(st, "EndAddressOfRawData", 0) or 0),
+                    addr_index=int(getattr(st, "AddressOfIndex", 0) or 0),
+                    addr_callbacks=int(getattr(st, "AddressOfCallBacks", 0) or 0),
+                    size_zero_fill=int(getattr(st, "SizeOfZeroFill", 0) or 0),
+                    characteristics=int(getattr(st, "Characteristics", 0) or 0),
+                )
+            return {"present": False}
+        except Exception as e:
+            debug_print(f"WARNING - pefile TLS directory extraction failed: {e}")
+
+    # Bare-.i64 fallback: read IMAGE_TLS_DIRECTORY32/64 from IDB memory
+    try:
+        hdr_bytes = _get_pe_header_bytes_from_idb(ida_base)
+        parsed = _parse_pe_header_bytes(hdr_bytes, ida_image_base=ida_base) if hdr_bytes else None
+        is_64bit = parsed["is_64bit"] if parsed else bool(ida_ida.inf_is_64bit())
+        pe_base = parsed["pe_image_base"] if parsed else ida_base
+
+        tls_rva: Optional[int] = None
+        tls_size: int = 40 if is_64bit else 24
+        if parsed:
+            dd9 = parsed["data_directories"]["directories"][9]
+            if dd9["rva"]:
+                tls_rva = int(dd9["rva"])
+                if dd9["size"]:
+                    tls_size = int(dd9["size"])
+
+        tls_ea = (ida_base + tls_rva) if tls_rva else ida_idaapi.BADADDR
+        if tls_ea == ida_idaapi.BADADDR:
+            for sym in ("_tls_used", "__tls_used"):
+                ea = ida_name.get_name_ea(ida_idaapi.BADADDR, sym)
+                if ea != ida_idaapi.BADADDR:
+                    tls_ea = int(ea)
+                    if tls_ea >= ida_base:
+                        tls_rva = tls_ea - ida_base
+                    break
+
+        if tls_ea == ida_idaapi.BADADDR:
+            return {"present": False}
+
+        struct_size = 40 if is_64bit else 24
+        is_loaded_fn = getattr(ida_bytes, "is_loaded", None)
+        if callable(is_loaded_fn) and not is_loaded_fn(tls_ea):
+            return {"present": False}
+
+        raw = ida_bytes.get_bytes(tls_ea, struct_size)
+        if not raw or len(raw) < struct_size:
+            return {"present": False}
+
+        fmt = "<QQQQII" if is_64bit else "<IIIIII"
+        start_raw, end_raw, addr_idx, addr_cb, zero_fill, chars = struct.unpack_from(fmt, raw, 0)
+        return _build_tls_dict(
+            dir_rva=tls_rva,
+            dir_size=tls_size,
+            pe_base=pe_base,
+            start_raw=start_raw,
+            end_raw=end_raw,
+            addr_index=addr_idx,
+            addr_callbacks=addr_cb,
+            size_zero_fill=zero_fill,
+            characteristics=chars,
+        )
+    except Exception as e:
+        debug_print(f"TRACE - IDB TLS directory fallback read failed: {e}")
+        return {"present": False}
+
+
+def _read_segment_bytes_zero_filled(start_ea: int, end_ea: int) -> bytes:
+    """Read segment bytes ``[start_ea, end_ea)``, strictly 0x00-filling unloaded ranges.
+
+    IDA's ``ida_bytes.get_bytes(ea, size)`` defaults to ``GMB_READALL``, which
+    fills unloaded ``.bss`` / ``SEG_XTRN`` bytes with ``0xFF`` (or returns
+    ``None`` in some configurations). This helper uses ``get_bytes_and_mask``
+    (when available) or ``is_loaded``-guarded reads so unloaded ranges are
+    ALWAYS ``0x00``-filled, never ``0xFF``-filled.
+    """
+    size = int(end_ea - start_ea)
+    if size <= 0:
+        return b""
+
+    # Fast path: single native call returning (raw_bytes, LSB-first loaded bitmask)
+    get_bm = getattr(ida_bytes, "get_bytes_and_mask", None)
+    if callable(get_bm):
+        try:
+            bm = get_bm(start_ea, size)
+            if bm is not None and isinstance(bm, tuple) and len(bm) == 2:
+                raw, mask = bm
+                if (
+                    isinstance(raw, (bytes, bytearray))
+                    and isinstance(mask, (bytes, bytearray))
+                    and len(raw) == size
+                ):
+                    full_mask_bytes = size // 8
+                    rem_bits = size % 8
+                    if len(mask) >= full_mask_bytes + (1 if rem_bits else 0):
+                        all_loaded = (
+                            mask[:full_mask_bytes] == b"\xff" * full_mask_bytes
+                            and (
+                                rem_bits == 0
+                                or (mask[full_mask_bytes] & ((1 << rem_bits) - 1))
+                                == ((1 << rem_bits) - 1)
+                            )
+                        )
+                        if all_loaded:
+                            return bytes(raw)
+                        out = bytearray(raw)
+                        for byte_idx in range(full_mask_bytes + (1 if rem_bits else 0)):
+                            m = mask[byte_idx]
+                            if m == 0xFF:
+                                continue
+                            base = byte_idx * 8
+                            if m == 0x00:
+                                end = min(base + 8, size)
+                                out[base:end] = b"\x00" * (end - base)
+                            else:
+                                for bit in range(8):
+                                    pos = base + bit
+                                    if pos >= size:
+                                        break
+                                    if not (m & (1 << bit)):
+                                        out[pos] = 0
+                        return bytes(out)
+        except Exception:
+            pass
+
+    # Fallback path: page-by-page read strictly guarded by ida_bytes.is_loaded
+    out = bytearray(size)
+    is_loaded_fn = getattr(ida_bytes, "is_loaded", None)
+    get_byte_fn = getattr(ida_bytes, "get_byte", None)
+    page_size = 0x1000
+    offset = 0
+    while offset < size:
+        chunk_len = min(page_size, size - offset)
+        ea = start_ea + offset
+        if callable(is_loaded_fn):
+            # Probe endpoints and interior to avoid reading unloaded bytes
+            if is_loaded_fn(ea) and is_loaded_fn(ea + chunk_len - 1):
+                all_page_loaded = True
+                for i in range(1, chunk_len - 1):
+                    if not is_loaded_fn(ea + i):
+                        all_page_loaded = False
+                        break
+                if all_page_loaded:
+                    chunk = ida_bytes.get_bytes(ea, chunk_len)
+                    if chunk is not None and len(chunk) == chunk_len:
+                        out[offset : offset + chunk_len] = chunk
+                        offset += chunk_len
+                        continue
+            # Mixed or unloaded page: copy only contiguous loaded runs
+            i = 0
+            while i < chunk_len:
+                if not is_loaded_fn(ea + i):
+                    i += 1
+                    continue
+                run_start = i
+                while i < chunk_len and is_loaded_fn(ea + i):
+                    i += 1
+                run_len = i - run_start
+                run_bytes = ida_bytes.get_bytes(ea + run_start, run_len)
+                if run_bytes is not None and len(run_bytes) == run_len:
+                    out[offset + run_start : offset + run_start + run_len] = run_bytes
+                elif callable(get_byte_fn):
+                    for k in range(run_len):
+                        out[offset + run_start + k] = int(get_byte_fn(ea + run_start + k)) & 0xFF
+        else:
+            chunk = ida_bytes.get_bytes(ea, chunk_len)
+            if chunk is not None and len(chunk) == chunk_len:
+                out[offset : offset + chunk_len] = chunk
+        offset += chunk_len
+    return bytes(out)
+
+
+def extract_segments_rows() -> List[tuple]:
+    """Extract zlib-compressed segment blobs for all non-``SEG_ABSSYM`` IDA segments.
+
+    Returns tuples matching the ``segments`` table INSERT column order:
+    ``(seg_index, name, start_ea, end_ea, virtual_size, perm, seg_type, compression, data_blob)``.
+    """
+    rows: List[tuple] = []
+    seg_abssym = getattr(ida_segment, "SEG_ABSSYM", 10)
+    seg_index = 0
+    for seg in ida_compat.iter_segments():
+        if seg.type == seg_abssym:
+            continue
+        virtual_size = int(seg.end_ea - seg.start_ea)
+        if virtual_size < 0:
+            continue
+        raw = _read_segment_bytes_zero_filled(seg.start_ea, seg.end_ea)
+        compressed = zlib.compress(raw, level=6)
+        rows.append((
+            seg_index,
+            seg.name or "",
+            _to_sqlite_int64(seg.start_ea),
+            _to_sqlite_int64(seg.end_ea),
+            virtual_size,
+            int(seg.perm),
+            int(seg.type),
+            "zlib",
+            compressed,
+        ))
+        seg_index += 1
+    return rows
+
+
 def _read_load_config_from_idb(ida_base: int) -> Dict[str, Optional[int]]:
-    """Fallback PE Load Config reader directly from IDB-mapped PE headers when pefile is absent."""
+    """Fallback PE Load Config reader directly from IDB PE headers (with `$ PE header` netnode fallback)."""
     result: Dict[str, Optional[int]] = {
         "security_cookie": None,
         "guard_cf_check_function_pointer": None,
@@ -1768,12 +2429,12 @@ def _read_load_config_from_idb(ida_base: int) -> Dict[str, Optional[int]]:
         "guard_xfg_table_dispatch_function_pointer": None,
     }
     try:
-        dos = ida_bytes.get_bytes(ida_base, 0x40)
-        if not dos or len(dos) < 0x40 or dos[:2] != b"MZ":
+        hdr = _get_pe_header_bytes_from_idb(ida_base)
+        if not hdr or len(hdr) < 0x40 or hdr[:2] != b"MZ":
             return result
-        e_lfanew = struct.unpack_from("<I", dos, 0x3C)[0]
-        nt = ida_bytes.get_bytes(ida_base + e_lfanew, 0x110)
-        if not nt or len(nt) < 0x80 or nt[:4] != b"PE\x00\x00":
+        e_lfanew = struct.unpack_from("<I", hdr, 0x3C)[0]
+        nt = hdr[e_lfanew:]
+        if len(nt) < 0x80 or nt[:4] != b"PE\x00\x00":
             return result
         opt_off = 24
         magic = struct.unpack_from("<H", nt, opt_off)[0]
@@ -1812,6 +2473,9 @@ def _read_load_config_from_idb(ida_base: int) -> Dict[str, Optional[int]]:
         if lc_rva == 0:
             return result
         lc_ea = ida_base + lc_rva
+        is_loaded_fn = getattr(ida_bytes, "is_loaded", None)
+        if callable(is_loaded_fn) and not is_loaded_fn(lc_ea):
+            return result
         lc_hdr = ida_bytes.get_bytes(lc_ea, 4)
         if not lc_hdr or len(lc_hdr) < 4:
             return result

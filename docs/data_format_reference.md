@@ -223,6 +223,11 @@ Note: `check_analyzed_files.py` compares flags with `force_reanalyze` removed. `
 | `security_features`      | TEXT      | JSON string of feature assessments.                                                                      |
 | `exception_info`         | TEXT      | JSON string for exception directory.                                                                     |
 | `load_config`            | TEXT      | JSON string for PE Load Config data.                                                                     |
+| `pe_image_base`          | INTEGER   | Original PE `OPTIONAL_HEADER.ImageBase` (signed 64-bit two's-complement wrap if $\ge 2^{63}$; NULL on pre‑v4 DBs until re‑analyzed). |
+| `ida_image_base`         | INTEGER   | `ida_nalt.get_imagebase()` used for all EAs in `functions`, `imports`, `globals`, and `segments` (NULL on pre‑v4 DBs until re‑analyzed). |
+| `pe_header_blob`         | BLOB      | Raw PE header bytes (`pe.__data__[:min(len, SizeOfHeaders, first_sec_rva)]` or reconstructed from `$ PE header` netnode on bare‑`.i64` extraction). |
+| `data_directories`       | TEXT      | JSON object containing `machine`, `machine_hex`, `subsystem`, `magic`, `pe_image_base`, `ida_image_base`, and deterministic 16-entry `directories[0..15]` (`index`, `name`, `rva`, `size`). |
+| `tls_directory`          | TEXT      | JSON object for full `IMAGE_TLS_DIRECTORY32/64` metadata with rebased EAs (`present`, `directory_rva`, `directory_size`, `start_address_of_raw_data_ea`, `end_address_of_raw_data_ea`, `address_of_index_ea`, `address_of_callbacks_ea`, `size_of_zero_fill`, `characteristics`), populated even when `AddressOfCallBacks == 0`. |
 | `analysis_timestamp`     | TIMESTAMP | Timestamp (`YYYY-MM-DD HH:MM:SS`) recorded when the `file_info` row is inserted.                         |
 
 #### Table: `functions`
@@ -354,14 +359,14 @@ WHERE x.target_name LIKE '%g_pSvchostSharedGlobals%'
 | `module_name`                | TEXT      | Resolved import module (DLL), post API‑set resolution.                                                    |
 | `raw_module_name`            | TEXT      | Original import module / API‑set name (pre‑resolution).                                                  |
 | `is_api_set`                 | BOOLEAN   | True when `module_name` differs from `raw_module_name` (API‑set).                                         |
-| `is_delay_loaded`             | BOOLEAN   | True for delay‑load imports (which carry `iat_ea = NULL`).                                               |
+| `is_delay_loaded`             | BOOLEAN   | True for delay‑load imports (`.didat` slots).                                                            |
 | `function_name`               | TEXT      | Demangled/cleaned import name.                                                                          |
 | `mangled_name`               | TEXT      | Mangled/cleaned import name (always non‑empty; part of the uniqueness key).                              |
 | `ordinal`                     | INTEGER   | Import ordinal, NULL for named imports.                                                                  |
-| `iat_ea`                      | INTEGER   | Import Address Table entry EA. NULL for delay‑load imports (no fixed address until loaded).                |
+| `iat_ea`                      | INTEGER   | Import Address Table or delay-load `.didat` slot EA (rebased to `ida_image_base`). Non-null for both regular and delay-load imports in schema v4. |
 | `function_signature_extended` | TEXT      | Extended signature from IDA type info when present.                                                      |
 
-**Uniqueness constraint**: `UNIQUE(module_name, mangled_name)` deduplicates named imports (NULL ordinals are distinct in SQLite, so ordinal is excluded from the key). Insertion uses `INSERT OR IGNORE`.
+**Uniqueness constraint**: `UNIQUE(module_name, mangled_name, iat_ea)` (widened in schema v4 from `(module_name, mangled_name)`) preserves distinct IAT and `.didat` slots even when two slots share `(module_name, mangled_name)`. Insertion uses `INSERT OR IGNORE`.
 
 ##### Use Cases
 
@@ -404,6 +409,22 @@ SELECT ea, name, writable FROM globals WHERE writable = 1;
 SELECT writable FROM globals WHERE name LIKE 'g_%CustomHeap%';
 ```
 
+#### Table: `segments`
+
+**Purpose**: Self-contained compressed memory image of all non-`SEG_ABSSYM` IDA segments (`.text`, `.rdata`, `.data`, `.pdata`, `.didat`, `.tls`, etc.), added in schema v4. Unloaded `.bss` tails and unloaded `SEG_XTRN` slots are strictly zero-filled (`0x00`, never `0xFF`) using IDA loaded-byte masks before compression. Cleared and repopulated atomically inside the extraction transaction.
+
+| Column Name    | Data Type | Description                                                                                      |
+| :------------- | :-------- | :----------------------------------------------------------------------------------------------- |
+| `seg_index`    | INTEGER   | **PRIMARY KEY**. Zero-based ordinal index among persisted segments.                              |
+| `name`         | TEXT      | Segment name (e.g. `.text`, `.rdata`, `.data`).                                                  |
+| `start_ea`     | INTEGER   | Segment start effective address (`ida_image_base`-rebased).                                      |
+| `end_ea`       | INTEGER   | Segment end effective address (exclusive).                                                       |
+| `virtual_size` | INTEGER   | Segment size in bytes (`end_ea - start_ea`).                                                     |
+| `perm`         | INTEGER   | Raw IDA segment permission bitmask (`SEGPERM_EXEC=1`, `SEGPERM_WRITE=2`, `SEGPERM_READ=4`).      |
+| `seg_type`     | INTEGER   | Raw IDA segment type (`SEG_XTRN=1`, `SEG_CODE=2`, `SEG_DATA=3`, etc.; `SEG_ABSSYM` excluded).    |
+| `compression`  | TEXT      | Compression algorithm (`'zlib'`, stdlib `zlib.compress(raw, level=6)`).                          |
+| `data_blob`    | BLOB      | Compressed raw segment bytes (decompresses to exact length `virtual_size`, unloaded bytes `0x00`). |
+
 #### Table: `schema_version`
 
 | Column Name         | Data Type | Description                                     |
@@ -418,6 +439,7 @@ SELECT writable FROM globals WHERE name LIKE 'g_%CustomHeap%';
 - **v1**: initial schema.
 - **v2**: adds `functions.function_address` (true start EA). v1 DBs migrate to v2; migrated rows are NULL for `function_address` until re‑analysis.
 - **v3**: adds `functions.function_end_address`/`function_size`/`function_flags`, the `imports` and `globals` tables, and EA‑prefixed `assembly_code` lines. v2 DBs migrate to v3 (columns added non‑destructively; new tables created empty); migrated rows are NULL for the three new function columns and the new tables are empty until re‑analysis.
+- **v4**: adds `file_info.pe_image_base`, `file_info.ida_image_base`, `file_info.pe_header_blob`, `file_info.data_directories`, and `file_info.tls_directory` (with `$ PE header` netnode bare-`.i64` fallback and static TLS support when `AddressOfCallBacks == 0`); widens `imports` uniqueness to `UNIQUE(module_name, mangled_name, iat_ea)` and populates non-null `.didat` slot EAs on delay-load imports; adds the `segments` table with zlib-compressed, `0x00`-filled segment blobs. v3 DBs migrate non-destructively to v4.
 
 #### Indices
 

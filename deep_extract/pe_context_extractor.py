@@ -10,7 +10,7 @@ import traceback
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Dict, List, Optional, Any, Tuple
+from typing import Dict, List, Optional, Any, Set, Tuple
 
 # Third-party imports (IDA Pro)
 import ida_auto
@@ -46,7 +46,12 @@ try:
     from . import string_analysis as _string_analysis_mod
     from . import tracking_state
     from . import xref_analysis as _xref_analysis_mod
-    from .imports_globals_helpers import flatten_imports_rows, merge_global_access
+    from .imports_globals_helpers import (
+        _norm_import_func_key,
+        combine_imports as _combine_imports_impl,
+        flatten_imports_rows,
+        merge_global_access,
+    )
     from .config import AnalysisConfig, normalize_comparison_flags
     from .logging_utils import debug_print, get_log_level
 except ImportError:
@@ -77,7 +82,12 @@ except ImportError:
     from deep_extract import string_analysis as _string_analysis_mod
     from deep_extract import tracking_state
     from deep_extract import xref_analysis as _xref_analysis_mod
-    from deep_extract.imports_globals_helpers import flatten_imports_rows, merge_global_access
+    from deep_extract.imports_globals_helpers import (
+        _norm_import_func_key,
+        combine_imports as _combine_imports_impl,
+        flatten_imports_rows,
+        merge_global_access,
+    )
     from deep_extract.config import AnalysisConfig, normalize_comparison_flags
     from deep_extract.logging_utils import debug_print, get_log_level
 
@@ -311,6 +321,7 @@ def init_sqlite_db(db_path: str, force_reanalyze: bool = False, pragmas: Optiona
                 conn.execute('DROP TABLE IF EXISTS function_xrefs')
                 conn.execute('DROP TABLE IF EXISTS imports')
                 conn.execute('DROP TABLE IF EXISTS globals')
+                conn.execute('DROP TABLE IF EXISTS segments')
 
             # Create schema_version table first
             conn.execute('''
@@ -362,6 +373,11 @@ def init_sqlite_db(db_path: str, force_reanalyze: bool = False, pragmas: Optiona
                     security_features TEXT,
                     exception_info TEXT,
                     load_config TEXT,
+                    pe_image_base INTEGER,
+                    ida_image_base INTEGER,
+                    pe_header_blob BLOB,
+                    data_directories TEXT,
+                    tls_directory TEXT,
                     analysis_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (file_path)
                 )
@@ -441,7 +457,7 @@ def init_sqlite_db(db_path: str, force_reanalyze: bool = False, pragmas: Optiona
                     ordinal INTEGER,
                     iat_ea INTEGER,
                     function_signature_extended TEXT,
-                    UNIQUE(module_name, mangled_name)
+                    UNIQUE(module_name, mangled_name, iat_ea)
                 )
             ''')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_imports_func_name ON imports(function_name COLLATE NOCASE)')
@@ -460,6 +476,21 @@ def init_sqlite_db(db_path: str, force_reanalyze: bool = False, pragmas: Optiona
             ''')
             conn.execute('CREATE INDEX IF NOT EXISTS idx_globals_name ON globals(name COLLATE NOCASE)')
 
+            # Self-contained compressed loaded segment blobs (schema v4)
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS segments (
+                    seg_index INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    start_ea INTEGER NOT NULL,
+                    end_ea INTEGER NOT NULL,
+                    virtual_size INTEGER NOT NULL,
+                    perm INTEGER NOT NULL,
+                    seg_type INTEGER NOT NULL,
+                    compression TEXT NOT NULL DEFAULT 'zlib',
+                    data_blob BLOB NOT NULL
+                )
+            ''')
+
         duration = time.time() - start_time
         debug_print(f"TRACE - Finished: init_sqlite_db. Duration: {duration:.4f}s")
         return True
@@ -471,16 +502,6 @@ def init_sqlite_db(db_path: str, force_reanalyze: bool = False, pragmas: Optiona
         if conn:
             conn.close()
 
-def _norm_import_func_key(name: str) -> str:
-    """Normalize import function names across x86 stdcall/cdecl/IDA decorations for dedup."""
-    s = constants._strip_import_prefix(name or "").strip()
-    if "(" in s and s.endswith(")"):
-        s = s.split("(", 1)[0].strip()
-    if "@" in s and s.startswith("_"):
-        s = s[1:].split("@", 1)[0]
-    return s.lower()
-
-
 def combine_imports(
     regular_imports: list,
     delay_load_imports: list,
@@ -488,90 +509,15 @@ def combine_imports(
 ) -> list:
     """Combine regular (IDA) and delay-load (pefile) imports without duplicating `.didat` entries.
 
-    IDA 9.5's ``enum_import_names`` already enumerates delay-load IAT slots with
-    ``is_delay_loaded = False``. This merges delay-load metadata by flipping matching
-    IDA entries in-place to ``is_delay_loaded = True`` (by exact IAT EA first when
-    ``delay_import_addresses`` is supplied, then by normalized module+function name
-    across all API-set buckets), appending only genuinely missing delay-load entries.
+    Delegates to :func:`deep_extract.imports_globals_helpers.combine_imports`
+    so the merge logic (exact-EA match first, ordinal/raw_module_name backfill,
+    preserving distinct `.didat` slot EAs) is unit-testable outside IDA.
     """
-    if not regular_imports:
-        regular_imports = []
-    if not delay_load_imports:
-        delay_load_imports = []
-
-    delay_eas = delay_import_addresses or set()
-    for mod in regular_imports:
-        for func in mod.get("functions", []):
-            ea_val = None
-            addr_raw = func.get("address")
-            if isinstance(addr_raw, str) and addr_raw:
-                try:
-                    ea_val = int(addr_raw, 16)
-                except ValueError:
-                    ea_val = None
-            elif isinstance(addr_raw, int):
-                ea_val = addr_raw
-            func["is_delay_loaded"] = bool(ea_val is not None and ea_val in delay_eas)
-
-    if not delay_load_imports:
-        return regular_imports
-
-    if not regular_imports:
-        for mod in delay_load_imports:
-            for func in mod.get("functions", []):
-                func["is_delay_loaded"] = True
-        return delay_load_imports
-
-    # Index ALL existing IDA import functions by normalized name and module (handling
-    # multiple API-set buckets resolving to the same host DLL, e.g. sechost.dll)
-    # and by exact EA when available.
-    by_mod_and_func: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    by_func_only: Dict[str, List[Dict[str, Any]]] = {}
-    by_raw_mod: Dict[str, Dict[str, Any]] = {}
-    by_res_mod: Dict[str, Dict[str, Any]] = {}
-    for mod in regular_imports:
-        res_key = (mod.get("module_name") or "").lower()
-        raw_key = (mod.get("raw_module_name") or res_key).lower()
-        by_raw_mod.setdefault(raw_key, mod)
-        by_res_mod.setdefault(res_key, mod)
-        for fn in mod.get("functions", []):
-            fk = _norm_import_func_key(fn.get("mangled_name") or fn.get("function_name") or fn.get("name") or "")
-            if fk:
-                by_mod_and_func.setdefault((res_key, fk), []).append(fn)
-                by_mod_and_func.setdefault((raw_key, fk), []).append(fn)
-                by_func_only.setdefault(fk, []).append(fn)
-
-    for dll in delay_load_imports:
-        res_key = (dll.get("module_name") or "").lower()
-        raw_key = (dll.get("raw_module_name") or res_key).lower()
-        unmatched_funcs = []
-        for func in dll.get("functions", []):
-            func["is_delay_loaded"] = True
-            fk = _norm_import_func_key(func.get("mangled_name") or func.get("function_name") or func.get("name") or "")
-            matches = by_mod_and_func.get((raw_key, fk)) or by_mod_and_func.get((res_key, fk))
-            if not matches and fk:
-                # If already matched via exact delay_import_addresses in another API-set bucket, don't duplicate
-                ea_matched = [f for f in by_func_only.get(fk, []) if f.get("is_delay_loaded")]
-                if ea_matched:
-                    matches = ea_matched
-            if matches:
-                for existing_fn in matches:
-                    existing_fn["is_delay_loaded"] = True
-            else:
-                unmatched_funcs.append(func)
-
-        if unmatched_funcs:
-            target_mod = by_raw_mod.get(raw_key) or by_res_mod.get(res_key)
-            if target_mod is not None:
-                target_mod["functions"].extend(unmatched_funcs)
-            else:
-                new_mod = dict(dll)
-                new_mod["functions"] = unmatched_funcs
-                regular_imports.append(new_mod)
-                by_raw_mod[raw_key] = new_mod
-                by_res_mod[res_key] = new_mod
-
-    return regular_imports
+    return _combine_imports_impl(
+        regular_imports,
+        delay_load_imports,
+        delay_import_addresses=delay_import_addresses,
+    )
 
 @contextmanager
 def get_db_connection(db_path, max_retries=720, retry_delay=5, pragmas: Optional[Dict[str, Any]] = None):
@@ -1905,7 +1851,10 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
     
     try:
         input_file_path = ida_nalt.get_input_file_path()
-        file_size = os.path.getsize(input_file_path)
+        try:
+            file_size = os.path.getsize(input_file_path)
+        except OSError:
+            file_size = None
         base_dir = os.path.dirname(input_file_path)
         file_name = os.path.basename(input_file_path)
         _, file_extension = os.path.splitext(file_name)
@@ -1981,8 +1930,9 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
                     sections, pdb_path, rich_header,
                     tls_callbacks, is_net_assembly, clr_metadata, idb_cache_path,
                     dll_characteristics, security_features, exception_info, load_config,
-                    analysis_timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pe_image_base, ida_image_base, pe_header_blob, data_directories,
+                    tls_directory, analysis_timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 input_file_path, base_dir, file_name, file_extension,
                 file_size,
@@ -2012,6 +1962,11 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
                 json_safety.to_json_safe(pe_metadata.get('security_features'), field_name="security_features"),
                 json_safety.to_json_safe(pe_metadata.get('exception_info'), field_name="exception_info"),
                 json_safety.to_json_safe(pe_metadata.get('load_config'), field_name="load_config"),
+                _pe_metadata_mod._to_sqlite_int64(pe_metadata.get('pe_image_base')),
+                _pe_metadata_mod._to_sqlite_int64(pe_metadata.get('ida_image_base')),
+                pe_metadata.get('pe_header_blob'),
+                json_safety.to_json_safe(pe_metadata.get('data_directories'), field_name="data_directories"),
+                json_safety.to_json_safe(advanced_pe_info.get('tls_directory'), field_name="tls_directory"),
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ))
             conn.commit()
@@ -2034,10 +1989,18 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
                 cursor.execute('DELETE FROM function_xrefs')
                 cursor.execute('DELETE FROM imports')
                 cursor.execute('DELETE FROM globals')
+                cursor.execute('DELETE FROM segments')
                 # Populate structured imports table (atomic with the rest of extraction).
                 try:
                     imports_data = json.loads(imports_json) if imports_json else []
-                    imports_rows = flatten_imports_rows(imports_data)
+                    imports_rows = [
+                        (
+                            r[0], r[1], r[2], r[3], r[4], r[5], r[6],
+                            _pe_metadata_mod._to_sqlite_int64(r[7]),
+                            r[8],
+                        )
+                        for r in flatten_imports_rows(imports_data)
+                    ]
                     if imports_rows:
                         cursor.executemany('''
                             INSERT OR IGNORE INTO imports (
@@ -2048,6 +2011,18 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
                         ''', imports_rows)
                 except Exception as imp_err:
                     debug_print(f"WARNING - imports table population failed: {imp_err}")
+                # Populate self-contained compressed segments table (schema v4).
+                try:
+                    segment_rows = _pe_metadata_mod.extract_segments_rows()
+                    if segment_rows:
+                        cursor.executemany('''
+                            INSERT OR REPLACE INTO segments (
+                                seg_index, name, start_ea, end_ea, virtual_size,
+                                perm, seg_type, compression, data_blob
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ''', segment_rows)
+                except Exception as seg_err:
+                    debug_print(f"WARNING - segments table population failed: {seg_err}")
                 cursor.execute('SAVEPOINT batch_sp')
                 batch_count = 0
                 global_acc = {}
@@ -2293,12 +2268,16 @@ def build_file_info_dict(config: AnalysisConfig, pe_data: Dict[str, Any]) -> Dic
     advanced_pe_info = pe_data.get('advanced_pe_info', {})
     runtime_info = pe_data.get('runtime_info', {})
     
+    try:
+        file_size_bytes = os.path.getsize(str(config.input_file_path))
+    except OSError:
+        file_size_bytes = None
     file_info = {
         'file_path': str(config.input_file_path),
         'base_dir': str(config.input_file_path.parent),
         'file_name': config.input_file_path.name,
         'file_extension': config.input_file_path.suffix,
-        'file_size_bytes': os.path.getsize(str(config.input_file_path)),
+        'file_size_bytes': file_size_bytes,
         'md5_hash': config.file_hashes.get('md5'),
         'sha256_hash': config.file_hashes.get('sha256'),
         'imports': pe_data.get('imports_json', '[]'),
@@ -2608,66 +2587,102 @@ def run_analysis_pipeline(config: AnalysisConfig) -> int:
         
         has_decompiler = ida_compat.is_decompiler_usable()
         
-        # PE extraction (requires pefile). If unavailable, proceed with IDA-only extraction.
+        # PE extraction (requires pefile + raw binary). Falls back cleanly to IDB / `$ PE header` netnode.
         version_info: Dict[str, Any] = {}
         pe_metadata: Dict[str, Any] = {}
-        advanced_pe_info: Dict[str, Any] = {"rich_header": {}, "tls_callbacks": []}
+        advanced_pe_info: Dict[str, Any] = {"rich_header": {}, "tls_callbacks": [], "tls_directory": {"present": False}}
         runtime_info: Dict[str, Any] = {}
         delay_import_addresses: set = set()
         load_config_ptrs: Dict[str, Optional[int]] = {}
+        pe_header_info: Dict[str, Any] = {}
+        tls_directory: Dict[str, Any] = {"present": False}
 
         # Imports/Exports
         raw_imports_list = []
-        if extractor_core.pefile is None:
-            debug_print("WARNING - 'pefile' not installed; skipping PE parsing-dependent extraction.")
+        has_raw_pe_file = bool(config.input_file_path and os.path.isfile(str(config.input_file_path)))
+        if extractor_core.pefile is None or not has_raw_pe_file:
+            if extractor_core.pefile is None:
+                debug_print("WARNING - 'pefile' not installed; using IDB / '$ PE header' netnode fallback.")
+            else:
+                debug_print("WARNING - Raw input PE file unavailable on disk; using IDB / '$ PE header' netnode fallback.")
             config.extract_pe_info = False
             config.extract_pe_metadata = False
             config.extract_advanced_pe = False
             config.extract_runtime_info = False
             load_config_ptrs = _pe_metadata_mod.extract_load_config_security_pointers(None)
             raw_imports_list = _pe_metadata_mod.extract_imports(None)
+            pe_header_info = _pe_metadata_mod.extract_pe_header_info(None)
+            tls_directory = _pe_metadata_mod.extract_tls_directory_metadata(None)
         else:
             pe_object = None
+            pe_parse_fallback = False
             try:
                 pe_object = extractor_core.pefile.PE(str(config.input_file_path), fast_load=False)
-
-                # Always extract LoadConfig security pointers (decoupled from --no-pe-metadata)
-                load_config_ptrs = _pe_metadata_mod.extract_load_config_security_pointers(pe_object)
-                raw_imports_list = _pe_metadata_mod.extract_imports(pe_object)
-
-                version_info = extractor_core.extract_version_info(pe_object) if config.extract_pe_info else {}
-                pe_metadata = extractor_core.extract_pe_metadata(pe_object) if config.extract_pe_metadata else {}
-
-                if config.extract_advanced_pe:
-                    advanced_pe_info = extractor_core.extract_advanced_pe_info(pe_object, has_decompiler, config.force_reanalyze)
-
-                runtime_info = extractor_core.extract_runtime_info(pe_object) if config.extract_runtime_info else {}
-
-                # Pre-compute delay-load import addresses while PE object is open
-                # to avoid a redundant PE parse in build_import_address_set
-                delay_import_addresses = set()
-                try:
-                    if hasattr(pe_object, 'DIRECTORY_ENTRY_DELAY_IMPORT'):
-                        ida_base = ida_nalt.get_imagebase()
-                        pe_base = pe_object.OPTIONAL_HEADER.ImageBase
-                        for dll in pe_object.DIRECTORY_ENTRY_DELAY_IMPORT:
-                            for imp in dll.imports:
-                                if imp.address:
-                                    ea = (imp.address - pe_base) + ida_base
-                                    delay_import_addresses.add(ea)
-                except Exception as e:
-                    debug_print(f"WARNING - Failed pre-computing delay-import addresses: {e}")
-
+            except (OSError, extractor_core.pefile.PEFormatError) as pe_open_err:
+                debug_print(
+                    f"WARNING - Input file could not be opened as raw PE ({pe_open_err}); "
+                    "falling back to IDB / '$ PE header' netnode extraction."
+                )
+                pe_parse_fallback = True
             except Exception as e:
                 debug_print(f"ERROR - PE parsing failed: {e}")
                 return_code = 1
                 return return_code
-            finally:
-                if pe_object is not None:
+
+            if pe_parse_fallback or pe_object is None:
+                load_config_ptrs = _pe_metadata_mod.extract_load_config_security_pointers(None)
+                raw_imports_list = _pe_metadata_mod.extract_imports(None)
+                pe_header_info = _pe_metadata_mod.extract_pe_header_info(None)
+                tls_directory = _pe_metadata_mod.extract_tls_directory_metadata(None)
+            else:
+                try:
+                    # Always extract LoadConfig security pointers, v4 PE header info, and TLS directory
+                    # (decoupled from --no-pe-metadata / --no-advanced-pe)
+                    load_config_ptrs = _pe_metadata_mod.extract_load_config_security_pointers(pe_object)
+                    raw_imports_list = _pe_metadata_mod.extract_imports(pe_object)
+                    pe_header_info = _pe_metadata_mod.extract_pe_header_info(pe_object)
+                    tls_directory = _pe_metadata_mod.extract_tls_directory_metadata(pe_object)
+
+                    version_info = extractor_core.extract_version_info(pe_object) if config.extract_pe_info else {}
+                    pe_metadata = extractor_core.extract_pe_metadata(pe_object) if config.extract_pe_metadata else {}
+
+                    if config.extract_advanced_pe:
+                        advanced_pe_info = extractor_core.extract_advanced_pe_info(pe_object, has_decompiler, config.force_reanalyze)
+
+                    runtime_info = extractor_core.extract_runtime_info(pe_object) if config.extract_runtime_info else {}
+
+                    # Pre-compute delay-load import addresses while PE object is open
+                    # to avoid a redundant PE parse in build_import_address_set
+                    delay_import_addresses = set()
                     try:
-                        pe_object.close()
+                        if hasattr(pe_object, 'DIRECTORY_ENTRY_DELAY_IMPORT'):
+                            ida_base = ida_nalt.get_imagebase()
+                            pe_base = pe_object.OPTIONAL_HEADER.ImageBase
+                            for dll in pe_object.DIRECTORY_ENTRY_DELAY_IMPORT:
+                                for imp in dll.imports:
+                                    if imp.address:
+                                        ea = (imp.address - pe_base) + ida_base
+                                        delay_import_addresses.add(ea)
                     except Exception as e:
-                        debug_print(f"WARNING - Failed to close PE object: {e}")
+                        debug_print(f"WARNING - Failed pre-computing delay-import addresses: {e}")
+
+                except Exception as e:
+                    debug_print(f"ERROR - PE parsing failed: {e}")
+                    return_code = 1
+                    return return_code
+                finally:
+                    if pe_object is not None:
+                        try:
+                            pe_object.close()
+                        except Exception as e:
+                            debug_print(f"WARNING - Failed to close PE object: {e}")
+
+        # Always preserve v4 PE header & static TLS directory metadata on pe_metadata / advanced_pe_info
+        for hdr_key in ("pe_image_base", "ida_image_base", "pe_header_blob", "data_directories"):
+            if pe_metadata.get(hdr_key) is None and pe_header_info.get(hdr_key) is not None:
+                pe_metadata[hdr_key] = pe_header_info.get(hdr_key)
+        if not advanced_pe_info.get("tls_directory") or not advanced_pe_info["tls_directory"].get("present"):
+            advanced_pe_info["tls_directory"] = tls_directory
             
         # Imports/Exports
         timer.start_phase("import_export_extraction")

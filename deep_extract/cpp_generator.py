@@ -933,8 +933,16 @@ class CppGenerator:
         # Rich Header - compiler/linker toolchain identification
         self._write_json_section(md_file, "Rich Header", file_info['rich_header'] if 'rich_header' in row_keys else None)
         
+        # TLS Directory - static __declspec(thread) TLS directory metadata
+        if 'tls_directory' in row_keys and file_info['tls_directory']:
+            self._write_json_section(md_file, "TLS Directory", file_info['tls_directory'])
+
         # TLS Callbacks - thread local storage callbacks (important for malware analysis)
         self._write_json_section(md_file, "TLS Callbacks", file_info['tls_callbacks'] if 'tls_callbacks' in row_keys else None)
+
+        # PE Data Directories (DataDirectory[0..15] + subsystem + machine)
+        if 'data_directories' in row_keys and file_info['data_directories']:
+            self._write_json_section(md_file, "Data Directories", file_info['data_directories'])
         
         # Load Config - SEH, CFG guard tables, etc.
         self._write_json_section(md_file, "Load Configuration", file_info['load_config'] if 'load_config' in row_keys else None)
@@ -1118,12 +1126,16 @@ class CppGenerator:
         
         # Key PE Metadata
         is_net_raw = file_info['is_net_assembly'] if 'is_net_assembly' in row_keys else None
+        pe_img_base = file_info['pe_image_base'] if 'pe_image_base' in row_keys else None
+        ida_img_base = file_info['ida_image_base'] if 'ida_image_base' in row_keys else None
         result["pe_metadata"] = {
             "compilation_timestamp": file_info['time_date_stamp_str'] if 'time_date_stamp_str' in row_keys else None,
             "file_modified_date": file_info['file_modified_date_str'] if 'file_modified_date_str' in row_keys else None,
             "pdb_path": file_info['pdb_path'] if 'pdb_path' in row_keys else None,
             "is_net_assembly": bool(is_net_raw) if is_net_raw is not None else None,
-            "idb_cache_path": file_info['idb_cache_path'] if 'idb_cache_path' in row_keys else None
+            "idb_cache_path": file_info['idb_cache_path'] if 'idb_cache_path' in row_keys else None,
+            "pe_image_base": f"0x{pe_img_base & 0xFFFFFFFFFFFFFFFF:X}" if pe_img_base is not None else None,
+            "ida_image_base": f"0x{ida_img_base & 0xFFFFFFFFFFFFFFFF:X}" if ida_img_base is not None else None,
         }
         
         # Parse JSON sections
@@ -1143,6 +1155,8 @@ class CppGenerator:
         result["dll_characteristics"] = parse_json_field('dll_characteristics')
         result["rich_header"] = parse_json_field('rich_header')
         result["tls_callbacks"] = parse_json_field('tls_callbacks')
+        result["tls_directory"] = parse_json_field('tls_directory')
+        result["data_directories"] = parse_json_field('data_directories')
         result["load_config"] = parse_json_field('load_config')
         result["exception_info"] = parse_json_field('exception_info')
         

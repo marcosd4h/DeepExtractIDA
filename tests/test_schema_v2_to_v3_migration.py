@@ -12,14 +12,17 @@ from deep_extract import schema
 
 _V3_ONLY_FUNCTION_COLS = {"function_end_address", "function_size", "function_flags"}
 _V3_ONLY_TABLES = {"imports", "globals"}
+_V4_ONLY_FILE_INFO_COLS = {
+    "pe_image_base", "ida_image_base", "pe_header_blob", "data_directories", "tls_directory"
+}
+_V4_ONLY_TABLES = {"segments"}
 
 
 def _make_v2_db() -> sqlite3.Connection:
-    """Build a realistic v2 DB from get_expected_schema() minus v3 additions.
+    """Build a realistic v2 DB from get_expected_schema() minus v3/v4 additions.
 
-    v2 = expected schema with the three new function columns removed and the
-    imports/globals tables dropped. This mirrors what a real v2 database
-    looks like, so post-migration structure validation can succeed.
+    v2 = expected schema with the three v3 function columns, five v4 file_info
+    columns, and the imports/globals/segments tables removed.
     """
     conn = sqlite3.connect(":memory:")
     conn.execute(
@@ -28,12 +31,14 @@ def _make_v2_db() -> sqlite3.Connection:
     )
     conn.execute("INSERT INTO schema_version (version, description) VALUES (2, 'v2')")
     for table_name, cols in schema.get_expected_schema().items():
-        if table_name == "schema_version" or table_name in _V3_ONLY_TABLES:
+        if table_name == "schema_version" or table_name in (_V3_ONLY_TABLES | _V4_ONLY_TABLES):
             continue
         kept = []
         for col_def in cols:
             parts = col_def.strip().split()
             if parts and parts[0] in _V3_ONLY_FUNCTION_COLS:
+                continue
+            if table_name == "file_info" and parts and parts[0] in _V4_ONLY_FILE_INFO_COLS:
                 continue
             kept.append(col_def)
         conn.execute(f"CREATE TABLE {table_name} ({', '.join(kept)})")
@@ -94,9 +99,18 @@ def test_sequential_v1_to_v3_migration():
     conn.execute("INSERT INTO schema_version (version, description) VALUES (1, 'v1')")
     v1_drop = _V3_ONLY_FUNCTION_COLS | {"function_address"}
     for table_name, cols in schema.get_expected_schema().items():
-        if table_name == "schema_version" or table_name in _V3_ONLY_TABLES:
+        if table_name == "schema_version" or table_name in (_V3_ONLY_TABLES | _V4_ONLY_TABLES):
             continue
-        kept = [c for c in cols if not (c.strip().split() and c.strip().split()[0] in v1_drop)]
+        kept = [
+            c for c in cols
+            if not (
+                c.strip().split()
+                and (
+                    c.strip().split()[0] in v1_drop
+                    or (table_name == "file_info" and c.strip().split()[0] in _V4_ONLY_FILE_INFO_COLS)
+                )
+            )
+        ]
         conn.execute(f"CREATE TABLE {table_name} ({', '.join(kept)})")
     assert schema.migrate_schema(conn, 1, 3)
     assert schema.get_current_schema_version(conn) == 3
@@ -106,10 +120,10 @@ def test_sequential_v1_to_v3_migration():
 
 def test_structure_validation_passes_after_migration():
     conn = _make_v2_db()
-    schema.migrate_schema(conn, 2, 3)
+    schema.migrate_schema(conn, 2, schema.CURRENT_SCHEMA_VERSION)
     ok, errors = schema.validate_schema_structure(conn)
-    assert ok, f"structure validation must pass after v3 migration: {errors}"
+    assert ok, f"structure validation must pass after migration to v{schema.CURRENT_SCHEMA_VERSION}: {errors}"
 
 
-def test_current_schema_version_is_three():
-    assert schema.CURRENT_SCHEMA_VERSION == 3
+def test_current_schema_version_is_at_least_three():
+    assert schema.CURRENT_SCHEMA_VERSION >= 3

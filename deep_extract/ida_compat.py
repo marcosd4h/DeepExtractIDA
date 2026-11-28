@@ -226,6 +226,18 @@ def reanalyze_function(ea: int) -> None:
         ida_funcs.reanalyze_function(pfn)
 
 
+def plan_and_wait(ea1: int, ea2: Optional[int] = None) -> int:
+    """Analyze ``[ea1, ea2]`` and wait.
+
+    IDA 9.5 requires both bounds. The historical one-argument form analyzed
+    from ``ea1`` through the end of the program, which is ``ea2 == BADADDR``.
+    """
+    import ida_auto
+    if ea2 is None:
+        ea2 = ida_idaapi.BADADDR
+    return int(ida_auto.plan_and_wait(ea1, ea2))
+
+
 def resolve_thunk_once(ea: int) -> Tuple[int, int]:
     """Resolve one thunk step via IDA kernel API.
 

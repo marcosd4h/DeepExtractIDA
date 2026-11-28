@@ -87,6 +87,12 @@ param(
     [Parameter(ParameterSetName = 'Directory', HelpMessage = "One or more directory paths to scan recursively for PE files")]
     [string[]]$ExtractDirRecursive,
 
+    # Directories (and everything under them) omitted from directory, file-list, and PID scans
+    [Parameter(ParameterSetName = 'Directory', HelpMessage = "Directories to skip, including all nested files. Matched as a path prefix.")]
+    [Parameter(ParameterSetName = 'FileList')]
+    [Parameter(ParameterSetName = 'Pid')]
+    [string[]]$ExcludeDir,
+
     # Parameter set for file-list based extraction
     [Parameter(Mandatory = $true, ParameterSetName = 'FileList', HelpMessage = "Path to text file containing list of PE files to analyze")]
     [ValidateScript({ 
@@ -190,6 +196,7 @@ param(
     [Parameter(HelpMessage = "Skip C++ file generation from decompiled code")] [switch]$NoGenerateCpp,
     [Parameter(HelpMessage = "Enable assembly (.asm) file generation (disabled by default)")] [switch]$GenerateAsm,
     [Parameter(HelpMessage = "Write CLAUDE.md so the output directory can host the DeepExtract AI Analysis Runtime (disabled by default)")] [switch]$EnableAI,
+    [Parameter(HelpMessage = "Print the candidate PE paths and exit before symbol download or IDA")] [switch]$ListOnly,
 
     # Symbol Download Options
     [Parameter(HelpMessage = "Skip automatic symbol (PDB) downloading before analysis (enabled by default)")]
@@ -231,7 +238,9 @@ function Show-Help {
     Write-Host "     Scans one or more directories for PE files (.exe, .dll, .sys)"
     Write-Host "     -ExtractDir <path>[,...]            Non-recursive (top-level only)"
     Write-Host "     -ExtractDirRecursive <path>[,...]   Recursive (includes subdirectories)"
-    Write-Host "     Both parameters can be combined in a single invocation."
+    Write-Host "     -ExcludeDir <path>[,...]            Skip these directories and everything under them"
+    Write-Host "     -ListOnly                           Print matching PE paths and exit before IDA"
+    Write-Host "     Both scan parameters can be combined in a single invocation."
     Write-Host ""
     Write-Host "  2. File List Mode" -ForegroundColor Green
     Write-Host "     Processes files listed in a text file (one path per line)"
@@ -947,12 +956,40 @@ function Confirm-DirectoryExists {
 }
 
 # Function to get candidate files by scanning a directory
+function Get-NormalizedExcludeRoots {
+    param([string[]]$Paths)
+
+    $roots = [System.Collections.Generic.List[string]]::new()
+    foreach ($dir in @($Paths)) {
+        if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+        $full = [System.IO.Path]::GetFullPath($dir.Trim()).TrimEnd('\', '/')
+        $roots.Add($full + '\')
+    }
+    return [string[]]$roots
+}
+
+function Test-ExcludedPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$FullPath,
+        [string[]]$ExcludeRoots
+    )
+    if (-not $ExcludeRoots -or $ExcludeRoots.Count -eq 0) { return $false }
+    $candidate = $FullPath.TrimEnd('\', '/') + '\'
+    foreach ($root in $ExcludeRoots) {
+        if ($candidate.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-CandidateFilesFromDirectory {
     param(
         [Parameter(Mandatory = $true)]
         [string]$ExtractDir,
         [Parameter()]
-        [switch]$Recursive
+        [switch]$Recursive,
+        [string[]]$ExcludeRoots
     )
 
     Write-Host "Searching for files in: $ExtractDir"
@@ -963,19 +1000,40 @@ function Get-CandidateFilesFromDirectory {
         if ($ext -and -not $ext.StartsWith('.')) { ".$ext" } else { $ext }
     } | Where-Object { $_ })
 
-    $searchParams = @{
-        LiteralPath = $ExtractDir
-        File        = $true
-    }
-    if ($Recursive) {
-        $searchParams['Recurse'] = $true
+    $rootFull = [System.IO.Path]::GetFullPath($ExtractDir).TrimEnd('\', '/')
+    if (Test-ExcludedPath -FullPath $rootFull -ExcludeRoots $ExcludeRoots) {
+        Write-Host "Skipping excluded directory: $rootFull"
+        return @()
     }
 
-    $allFiles = @(Get-ChildItem @searchParams -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension.ToLowerInvariant() -in $allowedExts })
+    $allFiles = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+    $pending = [System.Collections.Generic.Queue[string]]::new()
+    $pending.Enqueue($rootFull)
+    $excludedCount = 0
+
+    while ($pending.Count -gt 0) {
+        $current = $pending.Dequeue()
+        foreach ($file in @(Get-ChildItem -LiteralPath $current -File -ErrorAction SilentlyContinue)) {
+            if ($file.Extension.ToLowerInvariant() -in $allowedExts) {
+                $allFiles.Add($file)
+            }
+        }
+        if (-not $Recursive) { continue }
+        foreach ($subdir in @(Get-ChildItem -LiteralPath $current -Directory -ErrorAction SilentlyContinue)) {
+            if (Test-ExcludedPath -FullPath $subdir.FullName -ExcludeRoots $ExcludeRoots) {
+                $excludedCount++
+                Write-Host "Excluding directory: $($subdir.FullName)"
+                continue
+            }
+            $pending.Enqueue($subdir.FullName)
+        }
+    }
 
     Write-Host "Found $($allFiles.Count) total files matching extension criteria ($($allowedExts -join ', '))"
-    return $allFiles
+    if ($excludedCount -gt 0) {
+        Write-Host "Excluded $excludedCount directory tree(s) under $rootFull"
+    }
+    return [array]$allFiles
 }
 
 # Function to get candidate files from a list in a file
@@ -1881,7 +1939,8 @@ function Write-ExtractionReport {
         [Parameter(Mandatory = $false)][int[]]$targetPids,
         [Parameter(Mandatory = $false)][string[]]$processNames,
         [Parameter(Mandatory = $false)][string[]]$extractDirs,
-        [Parameter(Mandatory = $false)][string[]]$extractDirsRecursive
+        [Parameter(Mandatory = $false)][string[]]$extractDirsRecursive,
+        [Parameter(Mandatory = $false)][string[]]$excludeDirs
     )
     
     $timestamp = Get-Date -Format 'yyyy-MM-ddTHH:mm:ss'
@@ -1924,6 +1983,9 @@ function Write-ExtractionReport {
         }
         if ($extractDirsRecursive) {
             $report.extraction_info.extract_dirs_recursive = $extractDirsRecursive
+        }
+        if ($excludeDirs) {
+            $report.extraction_info.exclude_dirs = $excludeDirs
         }
     }
     
@@ -2518,15 +2580,21 @@ $scriptTokens = [string[]]$scriptTokenList
 $candidateFileList = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
 $pidModeInfoList = @()
 
+$excludeRoots = @(Get-NormalizedExcludeRoots -Paths $ExcludeDir)
+if ($excludeRoots.Count -gt 0) {
+    Write-Host "Excluding $($excludeRoots.Count) directory tree(s):"
+    foreach ($root in $excludeRoots) { Write-Host "  $root" }
+}
+
 if ($PSCmdlet.ParameterSetName -eq 'Directory') {
     foreach ($dir in @($ExtractDir)) {
         if (-not $dir) { continue }
-        $found = Get-CandidateFilesFromDirectory -ExtractDir $dir
+        $found = Get-CandidateFilesFromDirectory -ExtractDir $dir -ExcludeRoots $excludeRoots
         if ($found) { foreach ($f in $found) { $candidateFileList.Add($f) } }
     }
     foreach ($dir in @($ExtractDirRecursive)) {
         if (-not $dir) { continue }
-        $found = Get-CandidateFilesFromDirectory -ExtractDir $dir -Recursive
+        $found = Get-CandidateFilesFromDirectory -ExtractDir $dir -Recursive -ExcludeRoots $excludeRoots
         if ($found) { foreach ($f in $found) { $candidateFileList.Add($f) } }
     }
 }
@@ -2544,6 +2612,17 @@ elseif ($PSCmdlet.ParameterSetName -eq 'Pid') {
 }
 $candidateFiles = [array]$candidateFileList
 
+if ($excludeRoots.Count -gt 0 -and $candidateFiles.Count -gt 0) {
+    $beforeExclude = $candidateFiles.Count
+    $candidateFiles = @($candidateFiles | Where-Object {
+        -not (Test-ExcludedPath -FullPath $_.FullName -ExcludeRoots $excludeRoots)
+    })
+    $excludedFiles = $beforeExclude - $candidateFiles.Count
+    if ($excludedFiles -gt 0) {
+        Write-Host "Excluded $excludedFiles file(s) under -ExcludeDir."
+    }
+}
+
 # Deduplicate candidate files by full path
 if ($candidateFiles.Count -gt 0) {
     $beforeCount = $candidateFiles.Count
@@ -2552,6 +2631,14 @@ if ($candidateFiles.Count -gt 0) {
     if ($dedupRemoved -gt 0) {
         Write-Host "Deduplicated $dedupRemoved duplicate file(s) across sources. $($candidateFiles.Count) unique candidates remain."
     }
+}
+
+if ($ListOnly.IsPresent) {
+    Write-Host "LIST_ONLY_COUNT=$($candidateFiles.Count)"
+    foreach ($listed in @($candidateFiles)) {
+        Write-Host "LIST_ONLY_FILE=$($listed.FullName)"
+    }
+    exit 0
 }
 
 # Filter out files that have already been analyzed via shared Python engine
@@ -2598,6 +2685,7 @@ if ($files.Count -gt 0) {
         if ($PSCmdlet.ParameterSetName -eq 'Directory') {
             if ($ExtractDir) { $reportParams.extractDirs = $ExtractDir }
             if ($ExtractDirRecursive) { $reportParams.extractDirsRecursive = $ExtractDirRecursive }
+            if ($ExcludeDir) { $reportParams.excludeDirs = $ExcludeDir }
         }
         
         $reportPath = Write-ExtractionReport @reportParams

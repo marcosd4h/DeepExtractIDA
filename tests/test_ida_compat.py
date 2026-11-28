@@ -279,3 +279,20 @@ def test_ida_92_fallback_paths_and_contracts():
     expr_92 = types.SimpleNamespace(m=0x18, exflags=0x100)
     assert compat.cexpr_memref_byteoff(expr_92) == 0x18
     assert compat.cexpr_is_vftable(expr_92) is True
+
+
+def test_plan_and_wait_defaults_end_to_badaddr():
+    seen = {}
+    mods = _make_base_ida_mocks()
+    mods["ida_frame"] = types.SimpleNamespace()
+    mods["ida_funcs"] = types.SimpleNamespace()
+    mods["ida_segment"] = types.SimpleNamespace()
+    mods["ida_auto"] = types.SimpleNamespace(
+        plan_and_wait=lambda ea1, ea2, final_pass=True: seen.update(ea1=ea1, ea2=ea2, final_pass=final_pass) or 1
+    )
+    compat = _load_compat_with_mocks(mods)
+    with mock.patch.dict(sys.modules, {"ida_auto": mods["ida_auto"]}):
+        assert compat.plan_and_wait(0x101161F0) == 1
+    assert seen["ea1"] == 0x101161F0
+    assert seen["ea2"] == BADADDR
+    assert seen["final_pass"] is True

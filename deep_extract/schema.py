@@ -7,6 +7,7 @@ to prevent schema drift and ensure data integrity across tool versions.
 
 import sqlite3
 import json
+import re
 from typing import Dict, Optional, List, Tuple
 from datetime import datetime
 
@@ -14,8 +15,11 @@ from .logging_utils import debug_print
 
 
 # Current schema version - increment when making schema changes
-CURRENT_SCHEMA_VERSION = 3
-SCHEMA_VERSION_DESCRIPTION = "Add functions.function_end_address/function_size/function_flags; add imports & globals tables; assembly_code lines now prefixed with 0x<EA>"
+CURRENT_SCHEMA_VERSION = 4
+SCHEMA_VERSION_DESCRIPTION = (
+    "Add file_info PE header/base/data_directories/tls_directory columns; "
+    "widen imports UNIQUE constraint to include iat_ea; add segments table"
+)
 
 
 def get_expected_schema() -> Dict[str, List[str]]:
@@ -64,6 +68,11 @@ def get_expected_schema() -> Dict[str, List[str]]:
             'security_features TEXT',
             'exception_info TEXT',
             'load_config TEXT',
+            'pe_image_base INTEGER',
+            'ida_image_base INTEGER',
+            'pe_header_blob BLOB',
+            'data_directories TEXT',
+            'tls_directory TEXT',
             'analysis_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
             'PRIMARY KEY (file_path)'
         ],
@@ -114,7 +123,7 @@ def get_expected_schema() -> Dict[str, List[str]]:
             'ordinal INTEGER',
             'iat_ea INTEGER',
             'function_signature_extended TEXT',
-            'UNIQUE(module_name, mangled_name)',
+            'UNIQUE(module_name, mangled_name, iat_ea)',
         ],
         'globals': [
             'ea INTEGER PRIMARY KEY',
@@ -123,6 +132,17 @@ def get_expected_schema() -> Dict[str, List[str]]:
             'section TEXT',
             'writable BOOLEAN',
             'access_types TEXT',
+        ],
+        'segments': [
+            'seg_index INTEGER PRIMARY KEY',
+            'name TEXT NOT NULL',
+            'start_ea INTEGER NOT NULL',
+            'end_ea INTEGER NOT NULL',
+            'virtual_size INTEGER NOT NULL',
+            'perm INTEGER NOT NULL',
+            'seg_type INTEGER NOT NULL',
+            "compression TEXT NOT NULL DEFAULT 'zlib'",
+            'data_blob BLOB NOT NULL',
         ]
     }
 
@@ -367,6 +387,117 @@ def _migrate_v2_to_v3(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _migrate_v3_to_v4(conn: sqlite3.Connection) -> bool:
+    """v3 -> v4: add PE header / image-base / data_directories / tls_directory
+    columns to ``file_info``, widen ``imports`` uniqueness to
+    ``UNIQUE(module_name, mangled_name, iat_ea)``, and create the ``segments``
+    table.
+
+    Existing rows are preserved non-destructively (new ``file_info`` columns
+    start NULL and ``segments`` starts empty until re-analysis). Idempotent.
+    """
+    try:
+        cursor = conn.cursor()
+        cursor.execute("PRAGMA table_info(file_info)")
+        fi_columns = {row[1] for row in cursor.fetchall()}
+        new_file_info_cols = (
+            ("pe_image_base", "INTEGER"),
+            ("ida_image_base", "INTEGER"),
+            ("pe_header_blob", "BLOB"),
+            ("data_directories", "TEXT"),
+            ("tls_directory", "TEXT"),
+        )
+        with conn:
+            for col_name, col_type in new_file_info_cols:
+                if col_name not in fi_columns:
+                    conn.execute(
+                        f"ALTER TABLE file_info ADD COLUMN {col_name} {col_type}"
+                    )
+                    debug_print(f"Migration v3->v4: added file_info.{col_name} column")
+                else:
+                    debug_print(f"Migration v3->v4: file_info.{col_name} column already present")
+
+            # Widen imports table UNIQUE constraint to include iat_ea so
+            # distinct IAT/.didat slots sharing (module_name, mangled_name)
+            # are never silently dropped.
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='imports'"
+            ).fetchone()
+            if row is None:
+                conn.execute('''
+                    CREATE TABLE imports (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        module_name TEXT,
+                        raw_module_name TEXT,
+                        is_api_set BOOLEAN,
+                        is_delay_loaded BOOLEAN,
+                        function_name TEXT,
+                        mangled_name TEXT,
+                        ordinal INTEGER,
+                        iat_ea INTEGER,
+                        function_signature_extended TEXT,
+                        UNIQUE(module_name, mangled_name, iat_ea)
+                    )
+                ''')
+                conn.execute('CREATE INDEX IF NOT EXISTS idx_imports_func_name ON imports(function_name COLLATE NOCASE)')
+                conn.execute('CREATE INDEX IF NOT EXISTS idx_imports_module ON imports(module_name COLLATE NOCASE)')
+            else:
+                existing_ddl = re.sub(r"\s+", "", (row[0] or "").lower())
+                if "unique(module_name,mangled_name,iat_ea)" not in existing_ddl:
+                    conn.execute('DROP TABLE IF EXISTS imports_v4_tmp')
+                    conn.execute('''
+                        CREATE TABLE imports_v4_tmp (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            module_name TEXT,
+                            raw_module_name TEXT,
+                            is_api_set BOOLEAN,
+                            is_delay_loaded BOOLEAN,
+                            function_name TEXT,
+                            mangled_name TEXT,
+                            ordinal INTEGER,
+                            iat_ea INTEGER,
+                            function_signature_extended TEXT,
+                            UNIQUE(module_name, mangled_name, iat_ea)
+                        )
+                    ''')
+                    conn.execute('''
+                        INSERT OR IGNORE INTO imports_v4_tmp (
+                            id, module_name, raw_module_name, is_api_set,
+                            is_delay_loaded, function_name, mangled_name,
+                            ordinal, iat_ea, function_signature_extended
+                        )
+                        SELECT id, module_name, raw_module_name, is_api_set,
+                               is_delay_loaded, function_name, mangled_name,
+                               ordinal, iat_ea, function_signature_extended
+                        FROM imports
+                    ''')
+                    conn.execute('DROP TABLE imports')
+                    conn.execute('ALTER TABLE imports_v4_tmp RENAME TO imports')
+                    conn.execute('CREATE INDEX IF NOT EXISTS idx_imports_func_name ON imports(function_name COLLATE NOCASE)')
+                    conn.execute('CREATE INDEX IF NOT EXISTS idx_imports_module ON imports(module_name COLLATE NOCASE)')
+                    debug_print("Migration v3->v4: widened imports UNIQUE(module_name, mangled_name, iat_ea)")
+
+            # Create self-contained compressed segments table if absent.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS segments (
+                    seg_index INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    start_ea INTEGER NOT NULL,
+                    end_ea INTEGER NOT NULL,
+                    virtual_size INTEGER NOT NULL,
+                    perm INTEGER NOT NULL,
+                    seg_type INTEGER NOT NULL,
+                    compression TEXT NOT NULL DEFAULT 'zlib',
+                    data_blob BLOB NOT NULL
+                )
+            ''')
+        debug_print("Migration v3->v4: file_info v4 columns, widened imports, and segments table ensured")
+        return True
+    except Exception as e:
+        debug_print(f"ERROR - Migration v3->v4 failed: {str(e)}")
+        return False
+
+
 def migrate_schema(conn: sqlite3.Connection, from_version: int, to_version: int) -> bool:
     """
     Migrates database schema from one version to another.
@@ -386,6 +517,7 @@ def migrate_schema(conn: sqlite3.Connection, from_version: int, to_version: int)
         migrations = {
             (1, 2): _migrate_v1_to_v2,
             (2, 3): _migrate_v2_to_v3,
+            (3, 4): _migrate_v3_to_v4,
         }
         
         # Execute migrations in sequence

@@ -100,13 +100,19 @@ def test_all_ddl_executes_against_sqlite_in_source_order():
         conn.execute(sql)
     conn.commit()
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert {"functions", "imports", "globals", "function_xrefs", "file_info", "schema_version"} <= tables
+    assert {"functions", "imports", "globals", "segments", "function_xrefs", "file_info", "schema_version"} <= tables
     fcols = {r[1] for r in conn.execute("PRAGMA table_info(functions)")}
     assert {"function_address", "function_end_address", "function_size", "function_flags"} <= fcols
     icols = {r[1] for r in conn.execute("PRAGMA table_info(imports)")}
     assert {"module_name", "mangled_name", "iat_ea", "is_delay_loaded"} <= icols
     gcols = {r[1] for r in conn.execute("PRAGMA table_info(globals)")}
     assert {"ea", "name", "size", "section", "writable", "access_types"} <= gcols
+    scols = {r[1] for r in conn.execute("PRAGMA table_info(segments)")}
+    assert {"seg_index", "name", "start_ea", "end_ea", "virtual_size", "perm", "seg_type", "compression", "data_blob"} <= scols
+    ficols = {r[1] for r in conn.execute("PRAGMA table_info(file_info)")}
+    assert {"pe_image_base", "ida_image_base", "pe_header_blob", "data_directories", "tls_directory"} <= ficols
+    imp_ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='imports'").fetchone()[0]
+    assert "UNIQUE(module_name, mangled_name, iat_ea)" in imp_ddl
     conn.close()
 
 
@@ -167,3 +173,19 @@ def test_functions_insert_columns_are_valid_schema_columns():
         if parts and parts[0].upper() not in ("PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "CONSTRAINT"):
             expected.add(parts[0])
     assert set(cols) <= expected, f"INSERT references unknown columns: {set(cols) - expected}"
+
+
+def test_v4_file_info_and_segments_inserts_match_arity():
+    all_inserts = _sorted(lambda s: re.match(r"\s*INSERT\b", s, re.IGNORECASE))
+    fi_sql = next(s for s in all_inserts if "INTO file_info" in s)
+    _, fi_cols, fi_ph = _parse_insert(fi_sql)
+    assert len(fi_cols) == len(fi_ph) == 37
+    assert {"pe_image_base", "ida_image_base", "pe_header_blob", "data_directories", "tls_directory"} <= set(fi_cols)
+
+    seg_sql = next(s for s in all_inserts if "INTO segments" in s)
+    _, seg_cols, seg_ph = _parse_insert(seg_sql)
+    assert len(seg_cols) == len(seg_ph) == 9
+    assert set(seg_cols) == {
+        "seg_index", "name", "start_ea", "end_ea", "virtual_size",
+        "perm", "seg_type", "compression", "data_blob",
+    }
