@@ -242,7 +242,7 @@ The script supports three input modes, which can be combined in a single invocat
 - **File list:** `-FilesToAnalyze` accepts a text file with one path per line.
 - **PID mode:** `-TargetPid` extracts all modules loaded by one or more running processes (comma-separated PIDs).
 
-Files from all sources are merged into one batch and deduplicated. C++ code generation is enabled by default in batch mode; disable with `-NoGenerateCpp`. Assembly generation is disabled by default; enable with `-GenerateAsm`. The DeepExtract AI Analysis Runtime bootstrap (`CLAUDE.md`) is disabled by default; enable with `-EnableAI`.
+Files from all sources are merged into one batch and deduplicated. C++ code generation is enabled by default in batch mode; disable with `-NoGenerateCpp`. Assembly generation is disabled by default; enable with `-GenerateAsm`. The DeepExtract AI Analysis Runtime bootstrap ([`AGENTS.md`](https://agents.md/)) is disabled by default; enable with `-EnableAI`.
 
 Additional batch parameters:
 
@@ -256,7 +256,7 @@ Additional batch parameters:
 
 ```
 <StorageDir>/
-├── CLAUDE.md                      # AI runtime bootstrap (when -EnableAI)
+├── AGENTS.md                      # AI runtime bootstrap (when -EnableAI)
 ├── analyzed_modules_list.txt      # List of files analyzed (all modes)
 ├── extraction_report.json         # Summary report with success/failure stats
 ├── analyzed_files.db              # Master tracking database
@@ -331,7 +331,7 @@ Requires `symchk.exe` from the [Windows SDK Debugging Tools](https://developer.m
 | `-ForceReanalyze`         | Force re-analysis even if already processed |
 | `-NoGenerateCpp`          | Skip C++ code generation for AI review      |
 | `-GenerateAsm`            | Enable assembly (.asm) file generation (disabled by default) |
-| `-EnableAI`               | Write `CLAUDE.md` for the DeepExtract AI Analysis Runtime (disabled by default) |
+| `-EnableAI`               | Write `AGENTS.md` for the DeepExtract AI Analysis Runtime (disabled by default) |
 
 #### Usage Examples
 
@@ -458,7 +458,7 @@ Automated agents use the structured `inbound_xrefs`, `outbound_xrefs`, and the `
 
 ## AI Analysis Runtime
 
-The extraction output is designed to be consumed by [**DeepExtractRuntime**](https://github.com/marcosd4h/DeepExtractRuntime), a companion analysis runtime that operates on top of the SQLite databases and C++ files. The runtime deploys as an `.agent/` directory alongside the extraction data and operates across Claude Code, Cursor, Codex, and other AI coding environments.
+The extraction output is designed to be consumed by [**DeepExtractRuntime**](https://github.com/marcosd4h/DeepExtractRuntime), a companion analysis runtime that operates on top of the SQLite databases and C++ files. The runtime deploys into `.claude/` alongside the extraction data and operates across Cursor, OpenAI Codex, Claude Code, GitHub Copilot, Windsurf, Aider, Gemini CLI, and other AI coding environments supporting the open [`AGENTS.md`](https://agents.md/) format.
 
 The runtime provides:
 
@@ -470,12 +470,12 @@ The runtime provides:
 
 ### Installing the Runtime
 
-When `-EnableAI` is passed, the headless batch extractor writes a bootstrap file (`CLAUDE.md`) into the output directory. This file contains the full installation procedure and is recognized automatically by AI coding agents. To install the runtime:
+When `-EnableAI` is passed, the headless batch extractor writes an [`AGENTS.md`](https://agents.md/) bootstrap file into the output directory. This open-format file contains the full installation procedure and is recognized automatically across AI coding agents. To install the runtime:
 
-1. **Open the extraction output directory** (the `StorageDir` you passed to `headless_batch_extractor.ps1`) as a project in **Claude Code** or **Cursor**.
+1. **Open the extraction output directory** (the `StorageDir` you passed to `headless_batch_extractor.ps1`) as a project in **Cursor**, **Codex**, **Claude Code**, or any `AGENTS.md`-compatible agent.
 2. **Type `install DeepExtractRuntime`** in the agent chat.
 
-The agent reads the bootstrap instructions from `CLAUDE.md` and executes the full setup automatically: cloning the [DeepExtractRuntime](https://github.com/marcosd4h/DeepExtractRuntime) repository into `.agent/`, creating the `.claude` symlink for Claude Code, copying `.cursor/hooks.json` and `.cursor/rules/*.mdc` rule files for Cursor, and verifying the installation. No manual steps are required beyond the initial command.
+The agent reads the bootstrap instructions from `AGENTS.md` and executes the full setup automatically: cloning the [DeepExtractRuntime](https://github.com/marcosd4h/DeepExtractRuntime) repository into `.claude/`, copying `.cursor/hooks.json` and `.cursor/rules/*.mdc` rule files for Cursor, and verifying the installation. No manual steps are required beyond the initial command.
 
 Once installed, the runtime's slash commands (`/triage`, `/audit`, `/explain`, etc.) and specialized agents become available in the agent session. To update to the latest runtime version, type `update DeepExtractRuntime`.
 

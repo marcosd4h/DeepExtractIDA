@@ -195,7 +195,7 @@ param(
     [Parameter(HelpMessage = "Force re-analysis of previously analyzed files")] [switch]$ForceReanalyze,
     [Parameter(HelpMessage = "Skip C++ file generation from decompiled code")] [switch]$NoGenerateCpp,
     [Parameter(HelpMessage = "Enable assembly (.asm) file generation (disabled by default)")] [switch]$GenerateAsm,
-    [Parameter(HelpMessage = "Write CLAUDE.md so the output directory can host the DeepExtract AI Analysis Runtime (disabled by default)")] [switch]$EnableAI,
+    [Parameter(HelpMessage = "Write AGENTS.md so the output directory can host the DeepExtract AI Analysis Runtime (disabled by default)")] [switch]$EnableAI,
     [Parameter(HelpMessage = "Print the candidate PE paths and exit before symbol download or IDA")] [switch]$ListOnly,
 
     # Symbol Download Options
@@ -272,7 +272,7 @@ function Show-Help {
     Write-Host "  -ForceReanalyze         Force re-analysis of all files"
     Write-Host "  -NoGenerateCpp          Skip C++ code generation"
     Write-Host "  -GenerateAsm            Enable assembly (.asm) file generation"
-    Write-Host "  -EnableAI               Write CLAUDE.md for DeepExtract AI Analysis Runtime"
+    Write-Host "  -EnableAI               Write AGENTS.md for DeepExtract AI Analysis Runtime"
     Write-Host ""
     Write-Host "SYMBOL DOWNLOAD OPTIONS:" -ForegroundColor Yellow
     Write-Host "  Symbols (PDBs) are automatically downloaded before analysis using symchk.exe."
@@ -1134,10 +1134,12 @@ function Get-CandidateFilesFromPid {
 function Select-UnprocessedFiles {
     param(
         [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
         [System.IO.FileInfo[]]$candidateFiles,
         [Parameter(Mandatory = $true)]
         [string]$StorageDir,
         [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
         [string[]]$scriptTokens,
         [Parameter(Mandatory = $true)]
         [double]$staleLockHours,
@@ -1586,6 +1588,7 @@ function Start-IDAProcesses {
         [string]$StorageDir,
         [int]$MaxConcurrent,
         [Parameter(Mandatory = $true)]
+        [AllowEmptyCollection()]
         [string[]]$scriptTokens,
         [hashtable]$existingDbMap = @{}
     )
@@ -2001,17 +2004,26 @@ function Write-AgentFiles {
         [Parameter(Mandatory = $true)][string]$StorageDir
     )
 
-    $claudeContent = @'
+    if (-not (Test-Path -LiteralPath $StorageDir)) {
+        New-Item -ItemType Directory -Path $StorageDir -Force | Out-Null
+    }
+
+    $agentsContent = @'
 # DeepExtract AI Analysis Runtime
 
 > **MANDATORY SETUP -- READ THIS FIRST AND ACT IMMEDIATELY**
+>
+> This file follows the open [AGENTS.md](https://agents.md/) format for AI coding
+> agents (Cursor, OpenAI Codex, Claude Code, GitHub Copilot, Windsurf, Amp, Zed,
+> Goose, OpenCode, Factory, Junie, RooCode, Kilo Code, Aider, Gemini CLI, and
+> other compatible tools).
 >
 > This workspace REQUIRES the DeepExtract Agent Analysis Runtime (`.claude/`).
 > You MUST check whether `.claude/` exists and, if it does not, install it
 > NOW -- before responding to the user, before exploring files, before doing
 > any other work. **No analysis task can proceed without the runtime.**
 >
-> If `.claude/` already exists and contains `CLAUDE.md`, skip to
+> If `.claude/` already exists and contains `AGENTS.md` or `CLAUDE.md`, skip to
 > [Master Instructions](#master-instructions).
 
 ---
@@ -2046,10 +2058,10 @@ if (-not (Test-Path .claude)) { git clone https://github.com/marcosd4h/DeepExtra
 
 ### Step 2 -- Install Cursor integration
 
-Cursor discovers project rules from `.cursor/rules/*.mdc` and hooks from
-`.cursor/hooks.json`. Unlike Claude Code, Cursor does not read from `.claude/`
-directly. Create the `.cursor` directory structure, copy the hooks
-configuration, and copy rule files from `.claude/rules/` (renaming `.md`
+Cursor discovers `AGENTS.md` natively, plus project rules from `.cursor/rules/*.mdc`
+and hooks from `.cursor/hooks.json`. Unlike Claude Code, Cursor does not read rules
+or hooks from `.claude/` directly. Create the `.cursor` directory structure, copy
+the hooks configuration, and copy rule files from `.claude/rules/` (renaming `.md`
 to `.mdc`).
 
 > **Dual-runtime hooks**: `.claude/settings.json` is the Claude Code hooks
@@ -2084,7 +2096,7 @@ done
 
 ALL of the following MUST be true before you proceed:
 
-- `.claude/CLAUDE.md` exists and is readable.
+- `.claude/AGENTS.md` or `.claude/CLAUDE.md` exists and is readable.
 - `.claude/skills/`, `.claude/commands/`, `.claude/agents/`, `.claude/helpers/`, `.claude/hooks/`, and `.claude/config/` directories exist.
 - `.claude/settings.json` exists (Claude Code hooks config).
 - `.cursor/hooks.json` exists and is readable.
@@ -2171,7 +2183,7 @@ done
 
 Re-run the same verification from the bootstrap section:
 
-- `.claude/CLAUDE.md` exists and is readable.
+- `.claude/AGENTS.md` or `.claude/CLAUDE.md` exists and is readable.
 - `.claude/skills/`, `.claude/commands/`, `.claude/agents/`, `.claude/helpers/`, `.claude/hooks/`, and `.claude/config/` directories exist.
 - `.claude/settings.json` exists (Claude Code hooks config).
 - `.cursor/hooks.json` exists and is readable.
@@ -2190,11 +2202,12 @@ After a successful update, report:
 
 ## Master Instructions
 
-Now that the runtime is installed, **read and follow `.claude/CLAUDE.md`** as
-the authoritative instructions for this workspace. Treat every directive in
+Now that the runtime is installed, **read and follow `.claude/AGENTS.md`** (or
+`.claude/CLAUDE.md` if `.claude/AGENTS.md` is not present in the cloned runtime)
+as the authoritative instructions for this workspace. Treat every directive in
 that file as if it appeared here.
 
-`.claude/CLAUDE.md` contains:
+The runtime master instructions contain:
 
 - Quick rules and conventions for all analysis work
 - Workflow principles (plan-first, subagent usage, verification, elegance)
@@ -2206,7 +2219,7 @@ that file as if it appeared here.
 - Testing instructions
 
 **Do not duplicate or summarize those instructions here.** Always defer to
-`.claude/CLAUDE.md` for the complete and up-to-date reference.
+`.claude/AGENTS.md` / `.claude/CLAUDE.md` for the complete and up-to-date reference.
 
 ---
 
@@ -2216,19 +2229,28 @@ Project rules live in `.claude/rules/` as `.md` files with optional YAML
 frontmatter. They encode workspace conventions (error handling, JSON output,
 script invocation, caching, etc.) that all AI coding agents should follow.
 
-**Cursor** requires rules in `.cursor/rules/` with the `.mdc` extension for
-frontmatter processing (`alwaysApply`, `description`, `globs`). The bootstrap
-copies each `.claude/rules/*.md` file to `.cursor/rules/*.mdc`. After adding
-or editing rules in `.claude/rules/`, re-run the copy step from Step 2 or
-the Runtime Update procedure to sync.
+This workspace uses the open [`AGENTS.md`](https://agents.md/) convention
+(closest `AGENTS.md` to an edited file takes precedence; explicit user chat
+prompts override everything):
 
-**Claude Code** reads rules from `.claude/rules/` directly. Claude Code
-handles `.md` files with frontmatter natively.
-
-**Other environments** (OpenAI Codex, custom agents, or any tool that does
-not read `.cursor/rules/` or `.claude/rules/`): read project rules directly
-from `.claude/rules/`. Each `.md` file is self-contained and can be loaded
-as additional context or appended to the agent's system prompt.
+- **Cursor**: Discovers `AGENTS.md` natively and requires rules in `.cursor/rules/`
+  with the `.mdc` extension for frontmatter processing (`alwaysApply`, `description`,
+  `globs`). The bootstrap copies each `.claude/rules/*.md` file to `.cursor/rules/*.mdc`.
+  After adding or editing rules in `.claude/rules/`, re-run the copy step from Step 2
+  or the Runtime Update procedure to sync.
+- **OpenAI Codex, GitHub Copilot, Windsurf, Amp, Zed, Goose, OpenCode, Factory,
+  Junie, RooCode, Kilo Code, and other native `AGENTS.md` agents**: Discover
+  `AGENTS.md` automatically; read project rules directly from `.claude/rules/*.md`.
+- **Claude Code**: Reads `.claude/rules/*.md`, `.claude/settings.json`, and
+  `.claude/CLAUDE.md` directly once `.claude/` is cloned.
+- **Aider**: Configure `.aider.conf.yml` to load `AGENTS.md`:
+  ```yaml
+  read: AGENTS.md
+  ```
+- **Gemini CLI**: Configure `.gemini/settings.json` to load `AGENTS.md`:
+  ```json
+  { "context": { "fileName": "AGENTS.md" } }
+  ```
 
 ---
 
@@ -2242,19 +2264,21 @@ these extraction outputs.
 DeepExtractIDA extraction layout:
 
 ```
-CLAUDE.md                Bootstrap instructions (this file)
+AGENTS.md                Bootstrap instructions (this file)
 extraction_report.json   Batch extraction provenance and status
 
-extracted_code/          Decompiled C++ source, JSON metadata per module
+extracted_code/          Decompiled C++ source, ASM, and JSON metadata per module
   <module>/              e.g. appinfo_dll/, cmd_exe/, coredpus_dll/
     *.cpp                Grouped decompiled functions
+    *.asm                Grouped disassembly (when -GenerateAsm is enabled)
     file_info.json       PE metadata and analysis report
     file_info.md         Human-readable PE metadata summary
     function_index.json  Function-to-file index
     module_profile.json  Pre-computed module fingerprint
 
-extracted_dbs/           Per-binary SQLite analysis databases
-  <module>_<hash>.db     Individual analysis database (read-only)
+extracted_dbs/           Per-binary SQLite analysis databases (Schema v4)
+  <module>_<hash>.db     Individual analysis database (read-only: file_info, functions,
+                         function_xrefs, imports, globals, segments)
   analyzed_files.db      Tracking database (module index)
 
 idb_cache/               IDA database files (.i64) for re-analysis
@@ -2264,10 +2288,10 @@ logs/                    IDA analysis logs and batch extractor log
 All extraction databases are **read-only**. Never write to them.
 '@
 
-    $claudePath = Join-Path $StorageDir "CLAUDE.md"
-
-    $claudeContent | Out-File -FilePath $claudePath -Encoding UTF8
-    Write-Host "CLAUDE.md created at: $claudePath"
+    $agentsPath = Join-Path $StorageDir "AGENTS.md"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($agentsPath, $agentsContent, $utf8NoBom)
+    Write-Host "AGENTS.md created at: $agentsPath"
 }
 
 # Function to format duration in human-readable format
@@ -2708,6 +2732,9 @@ if ($files.Count -gt 0) {
 }
 else {
     Write-Host "No files to process. Skipping IDA analysis."
+    if ($EnableAI.IsPresent -and (Test-Path -LiteralPath $StorageDir)) {
+        Write-AgentFiles -StorageDir $StorageDir
+    }
 }
 
 Write-Host ""
