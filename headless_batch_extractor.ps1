@@ -2014,9 +2014,9 @@ function Write-AgentFiles {
 > **MANDATORY SETUP -- READ THIS FIRST AND ACT IMMEDIATELY**
 >
 > This file follows the open [AGENTS.md](https://agents.md/) format for AI coding
-> agents (Cursor, OpenAI Codex, Claude Code, GitHub Copilot, Windsurf, Amp, Zed,
-> Goose, OpenCode, Factory, Junie, RooCode, Kilo Code, Aider, Gemini CLI, and
-> other compatible tools).
+> agents (Cursor, OpenAI Codex, Claude Code, `omp` (`oh-my-pi`), GitHub Copilot,
+> Windsurf, Amp, Zed, Goose, OpenCode, Factory, Junie, RooCode, Kilo Code, Aider,
+> Gemini CLI, and other compatible tools).
 >
 > This workspace REQUIRES the DeepExtract Agent Analysis Runtime (`.claude/`).
 > You MUST check whether `.claude/` exists and, if it does not, install it
@@ -2061,8 +2061,8 @@ if (-not (Test-Path .claude)) { git clone https://github.com/marcosd4h/DeepExtra
 Cursor discovers `AGENTS.md` natively, plus project rules from `.cursor/rules/*.mdc`
 and hooks from `.cursor/hooks.json`. Unlike Claude Code, Cursor does not read rules
 or hooks from `.claude/` directly. Create the `.cursor` directory structure, copy
-the hooks configuration, and copy rule files from `.claude/rules/` (renaming `.md`
-to `.mdc`).
+the hooks configuration, and copy the committed Cursor `.mdc` rule twins from
+`.claude/.cursor/rules/` to `.cursor/rules/`.
 
 > **Dual-runtime hooks**: `.claude/settings.json` is the Claude Code hooks
 > config (PascalCase `SessionStart`, `Stop`, `SessionEnd`). `.claude/hooks.json`
@@ -2071,15 +2071,21 @@ to `.mdc`).
 > Python scripts which auto-detect the calling runtime and emit the correct
 > JSON response format.
 
+**Windows (cmd):**
+
+```cmd
+if not exist .cursor\rules mkdir .cursor\rules
+copy /Y .claude\hooks.json .cursor\hooks.json
+copy /Y .claude\.cursor\rules\*.mdc .cursor\rules\
+```
+
 **Windows (PowerShell):**
 
 ```powershell
 if (-not (Test-Path .cursor)) { New-Item -ItemType Directory -Path .cursor | Out-Null }
 if (-not (Test-Path .cursor\rules)) { New-Item -ItemType Directory -Path .cursor\rules | Out-Null }
 Copy-Item .claude\hooks.json .cursor\hooks.json -Force
-Get-ChildItem .claude\rules\*.md | ForEach-Object {
-    Copy-Item $_.FullName (".cursor\rules\" + $_.BaseName + ".mdc") -Force
-}
+Copy-Item .claude\.cursor\rules\*.mdc .cursor\rules\ -Force
 ```
 
 **bash (macOS / Linux / Windows Git Bash):**
@@ -2087,9 +2093,7 @@ Get-ChildItem .claude\rules\*.md | ForEach-Object {
 ```bash
 mkdir -p .cursor/rules
 cp .claude/hooks.json .cursor/hooks.json
-for f in .claude/rules/*.md; do
-    [ -f "$f" ] && cp "$f" ".cursor/rules/$(basename "${f%.md}.mdc")"
-done
+cp .claude/.cursor/rules/*.mdc .cursor/rules/
 ```
 
 ### Step 3 -- Verify
@@ -2100,7 +2104,7 @@ ALL of the following MUST be true before you proceed:
 - `.claude/skills/`, `.claude/commands/`, `.claude/agents/`, `.claude/helpers/`, `.claude/hooks/`, and `.claude/config/` directories exist.
 - `.claude/settings.json` exists (Claude Code hooks config).
 - `.cursor/hooks.json` exists and is readable.
-- `.cursor/rules/` is a directory containing `.mdc` copies of every `.claude/rules/*.md` file.
+- `.cursor/rules/` is a directory containing `.mdc` twins for every `.claude/rules/*.md` rule.
 
 If any check fails, remove the partial installation and re-run from Step 1:
 
@@ -2164,19 +2168,17 @@ After a successful pull, re-copy hooks and rules for Cursor:
 **PowerShell:**
 
 ```powershell
+if (-not (Test-Path .cursor\rules)) { New-Item -ItemType Directory -Path .cursor\rules | Out-Null }
 Copy-Item .claude\hooks.json .cursor\hooks.json -Force
-Get-ChildItem .claude\rules\*.md | ForEach-Object {
-    Copy-Item $_.FullName (".cursor\rules\" + $_.BaseName + ".mdc") -Force
-}
+Copy-Item .claude\.cursor\rules\*.mdc .cursor\rules\ -Force
 ```
 
 **bash:**
 
 ```bash
+mkdir -p .cursor/rules
 cp .claude/hooks.json .cursor/hooks.json
-for f in .claude/rules/*.md; do
-    [ -f "$f" ] && cp "$f" ".cursor/rules/$(basename "${f%.md}.mdc")"
-done
+cp .claude/.cursor/rules/*.mdc .cursor/rules/
 ```
 
 ### Step 2 -- Verify
@@ -2187,7 +2189,7 @@ Re-run the same verification from the bootstrap section:
 - `.claude/skills/`, `.claude/commands/`, `.claude/agents/`, `.claude/helpers/`, `.claude/hooks/`, and `.claude/config/` directories exist.
 - `.claude/settings.json` exists (Claude Code hooks config).
 - `.cursor/hooks.json` exists and is readable.
-- `.cursor/rules/` is a directory containing `.mdc` copies of every `.claude/rules/*.md` file.
+- `.cursor/rules/` is a directory containing `.mdc` twins for every `.claude/rules/*.md` rule.
 
 ### Step 3 -- Report
 
@@ -2223,6 +2225,15 @@ The runtime master instructions contain:
 
 ---
 
+## Quickstart by Agent Runtime
+
+- **Claude Code**: Open this extraction directory and run `claude`. Claude Code loads `.claude/CLAUDE.md`, `.claude/rules/*.md`, and `.claude/settings.json` hooks automatically. Start with `/triage <module>` or `/explain <module> <function>`.
+- **Cursor**: Open this extraction directory in Cursor. Cursor loads `AGENTS.md`, `.cursor/rules/*.mdc`, and `.cursor/hooks.json` automatically. Start with `/triage <module>` or `/search <term>`.
+- **OpenAI Codex**: Run `codex` in this extraction directory. Codex discovers `AGENTS.md`, follows `.claude/AGENTS.md`, and loads rules from `.claude/rules/*.md`.
+- **`omp` (`oh-my-pi`)**: Run `.claude/bin/deepextract-omp --project .` (or `deepextract-omp --project <StorageDir> -- --model openrouter/deepseek/deepseek-v4.1-flash -p "..."` from a standalone runtime checkout) for interactive/print sessions, or `python .claude/helpers/omp_rpc_client.py --process-cwd . --workspace-root . --host-tools prompt --message "..." --wait-settled -- omp --mode rpc --cwd . --approval-mode yolo --model openrouter/z-ai/glm-5.3-flash --thinking high` for headless JSON-RPC execution with all 13 read-only host tools.
+
+---
+
 ## Project Rules
 
 Project rules live in `.claude/rules/` as `.md` files with optional YAML
@@ -2235,14 +2246,17 @@ prompts override everything):
 
 - **Cursor**: Discovers `AGENTS.md` natively and requires rules in `.cursor/rules/`
   with the `.mdc` extension for frontmatter processing (`alwaysApply`, `description`,
-  `globs`). The bootstrap copies each `.claude/rules/*.md` file to `.cursor/rules/*.mdc`.
-  After adding or editing rules in `.claude/rules/`, re-run the copy step from Step 2
-  or the Runtime Update procedure to sync.
+  `globs`). The bootstrap copies each committed `.claude/.cursor/rules/*.mdc` twin to
+  `.cursor/rules/*.mdc`. After adding or editing rules in `.claude/rules/` (and their
+  `.claude/.cursor/rules/*.mdc` twins), re-run the copy step from Step 2 or the Runtime
+  Update procedure to sync.
 - **OpenAI Codex, GitHub Copilot, Windsurf, Amp, Zed, Goose, OpenCode, Factory,
   Junie, RooCode, Kilo Code, and other native `AGENTS.md` agents**: Discover
   `AGENTS.md` automatically; read project rules directly from `.claude/rules/*.md`.
 - **Claude Code**: Reads `.claude/rules/*.md`, `.claude/settings.json`, and
   `.claude/CLAUDE.md` directly once `.claude/` is cloned.
+- **`omp` (`oh-my-pi`)**: Links `.omp/{rules,agents,commands,skills,extensions}`
+  automatically when launched via `deepextract-omp`.
 - **Aider**: Configure `.aider.conf.yml` to load `AGENTS.md`:
   ```yaml
   read: AGENTS.md
@@ -2267,6 +2281,10 @@ DeepExtractIDA extraction layout:
 AGENTS.md                Bootstrap instructions (this file)
 extraction_report.json   Batch extraction provenance and status
 
+.claude/                 DeepExtract Agent Analysis Runtime (AGENTS.md, CLAUDE.md,
+                         commands/, skills/, agents/, helpers/, hooks/, rules/, config/)
+.cursor/                 Cursor IDE hooks.json and rules/*.mdc twins
+
 extracted_code/          Decompiled C++ source, ASM, and JSON metadata per module
   <module>/              e.g. appinfo_dll/, cmd_exe/, coredpus_dll/
     *.cpp                Grouped decompiled functions
@@ -2290,7 +2308,8 @@ All extraction databases are **read-only**. Never write to them.
 
     $agentsPath = Join-Path $StorageDir "AGENTS.md"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($agentsPath, $agentsContent, $utf8NoBom)
+    $normalizedContent = $agentsContent.Replace("`r`n", "`n") + "`n"
+    [System.IO.File]::WriteAllText($agentsPath, $normalizedContent, $utf8NoBom)
     Write-Host "AGENTS.md created at: $agentsPath"
 }
 

@@ -3,7 +3,7 @@
   "plugin": {
     "name": "DeepExtract",
     "entryPoint": "main.py",
-    "version": "0.9.16",
+    "version": "0.9.17",
     "idaVersions": [
       "9.1",
       "9.2",
