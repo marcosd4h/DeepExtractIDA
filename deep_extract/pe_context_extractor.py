@@ -1782,8 +1782,14 @@ def _process_single_function(
         # Build entry
         return {
             'function_id': addr_to_id.get(ea),
-            'function_address': func.start_ea,
-            'function_end_address': func.end_ea,
+            # Wrap into SQLite signed int64: images loaded above 2^63-1
+            # (e.g. hvix64.exe at ImageBase 0xFFFFF80000000000) overflow
+            # the signed 64-bit INTEGER domain on INSERT. Two's-complement
+            # wrap preserves the exact value (readers recover the unsigned
+            # EA with & 0xFFFFFFFFFFFFFFFF). Same pattern as the imports
+            # iat_ea and segments start/end_ea rows.
+            'function_address': _pe_metadata_mod._to_sqlite_int64(func.start_ea),
+            'function_end_address': _pe_metadata_mod._to_sqlite_int64(func.end_ea),
             'function_size': func.end_ea - func.start_ea,
             'function_flags': int(func.flags),
             'function_signature': demangled_name,
@@ -2159,7 +2165,11 @@ def extract_all_functions(sqlite_db_path, hashes, imports_json, exports_json, en
                             except Exception:
                                 size = 0
                             global_rows.append((
-                                ea,
+                                # Wrap into SQLite signed int64 (same pattern as
+                                # function_address / segments / imports iat_ea):
+                                # globals in images loaded above 2^63-1 overflow
+                                # the signed INTEGER domain on INSERT.
+                                _pe_metadata_mod._to_sqlite_int64(ea),
                                 info.get('name') or f"0x{ea:X}",
                                 size,
                                 section,

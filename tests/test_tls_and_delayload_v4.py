@@ -646,3 +646,54 @@ def test_to_sqlite_int64_handles_kernel_va_without_overflow():
     stored = conn.execute("SELECT base FROM t").fetchone()[0]
     assert (stored & 0xFFFFFFFFFFFFFFFF) == kernel_base
     conn.close()
+
+
+def test_high_image_base_ea_inserts_are_wrapped_at_all_db_sites():
+    """Regression gate for hvix64.exe (ImageBase 0xFFFFF80000000000):
+    every EA-bearing INSERT site in pe_context_extractor must route values
+    through _to_sqlite_int64, else SQLite raises OverflowError and the
+    whole file extraction rolls back. The imports iat_ea and segments
+    start/end_ea sites were already wrapped; this test fails if the
+    functions (function_address/function_end_address) or globals (ea)
+    sites lose their wrap.
+
+    Fails-Before / Passes-After: before the fix, the functions-site and
+    globals-site assertions fail (raw func.start_ea / raw ea).
+    """
+    source = (_DEEP / "pe_context_extractor.py").read_text(encoding="utf-8")
+
+    # functions insert site: dict construction in _process_single_function.
+    assert "'function_address': _pe_metadata_mod._to_sqlite_int64(func.start_ea)," in source, (
+        "functions.function_address must be wrapped with _to_sqlite_int64 "
+        "(high-ImageBase images overflow the signed SQLite INTEGER domain)"
+    )
+    assert "'function_end_address': _pe_metadata_mod._to_sqlite_int64(func.end_ea)," in source, (
+        "functions.function_end_address must be wrapped with _to_sqlite_int64"
+    )
+
+    # globals insert site: global_rows tuple construction.
+    assert "_pe_metadata_mod._to_sqlite_int64(ea)," in source, (
+        "globals.ea must be wrapped with _to_sqlite_int64"
+    )
+
+    # imports + segments sites (pre-existing wraps; guards against removal).
+    assert "_pe_metadata_mod._to_sqlite_int64(r[7])," in source, (
+        "imports.iat_ea wrap must not be removed"
+    )
+
+    # End-to-end: a wrapped hvix64-style EA inserts into a real SQLite table.
+    pe_meta, _ = _load_pe_metadata()
+    hvix_base = 0xFFFFF80000000000
+    func_ea = hvix_base + 0x3A64F0
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE functions (function_address INTEGER, function_end_address INTEGER)")
+    conn.execute(
+        "INSERT INTO functions VALUES (?, ?)",
+        (pe_meta._to_sqlite_int64(func_ea), pe_meta._to_sqlite_int64(func_ea + 0x100)),
+    )
+    row = conn.execute("SELECT function_address, function_end_address FROM functions").fetchone()
+    assert (row[0] & 0xFFFFFFFFFFFFFFFF) == func_ea
+    assert (row[1] & 0xFFFFFFFFFFFFFFFF) == func_ea + 0x100
+    # Size arithmetic survives the wrap: wrapped_end - wrapped_start == raw diff.
+    assert row[1] - row[0] == 0x100
+    conn.close()
