@@ -1491,21 +1491,23 @@ function Update-CompletedProcessInfo {
                     }
                     else { "unknown duration" }
 
+                    $queuePrefix = Get-QueuePositionPrefixFromInfo -Info $info
                     if ($exitCode -eq 0) {
-                        Write-Host "Completed: $fileName (PID $($p.Id)) in $durationStr - Exit code: 0" -ForegroundColor Green
+                        Write-Host "${queuePrefix}Completed: $fileName (PID $($p.Id)) in $durationStr - Exit code: 0" -ForegroundColor Green
                     }
                     else {
                         $codeLabel = if ($exitCode -lt 0 -or $exitCode -gt 255) {
                             "0x{0:X8}" -f ([uint32]($exitCode -band 0xFFFFFFFF))
                         }
                         else { "$exitCode" }
-                        Write-Host "Completed: $fileName (PID $($p.Id)) in $durationStr - Exit code: $codeLabel" -ForegroundColor Yellow
+                        Write-Host "${queuePrefix}Completed: $fileName (PID $($p.Id)) in $durationStr - Exit code: $codeLabel" -ForegroundColor Yellow
                         Invoke-MarkAnalysisFailed -CommonDbPath $CommonDbPath -FilePath $info.FileName -RunId $info.RunId
                     }
                     Complete-RunIdbLifecycle -Info $info -CommonDbPath $CommonDbPath -NoKeepIdbFlag $NoKeepIdbFlag
                 }
                 catch {
-                    Write-Warning "Could not retrieve exit code for PID $($p.Id): $($_.Exception.Message)"
+                    $queuePrefix = Get-QueuePositionPrefixFromInfo -Info $info
+                    Write-Warning "${queuePrefix}Could not retrieve exit code for PID $($p.Id): $($_.Exception.Message)"
                     $info['ExitCode'] = -1
                     $info['ExitCodeError'] = $_.Exception.Message
                     Invoke-MarkAnalysisFailed -CommonDbPath $CommonDbPath -FilePath $info.FileName -RunId $info.RunId
@@ -1544,7 +1546,8 @@ function Test-ProcessTimeouts {
             if ($info -and $info.StartTime) {
                 $elapsed = ($currentTime - $info.StartTime).TotalSeconds
                 if ($elapsed -ge $timeoutSeconds) {
-                    Write-Warning "Process for '$($info.FileName)' exceeded timeout of $($timeoutSeconds / 3600) hours (elapsed: $([math]::Round($elapsed / 3600, 2)) hours). Terminating..."
+                    $queuePrefix = Get-QueuePositionPrefixFromInfo -Info $info
+                    Write-Warning "${queuePrefix}Process for '$($info.FileName)' exceeded timeout of $($timeoutSeconds / 3600) hours (elapsed: $([math]::Round($elapsed / 3600, 2)) hours). Terminating..."
                     try {
                         $p.Kill()
                         $null = $p.WaitForExit($script:PROCESS_KILL_WAIT_MS)
@@ -1578,6 +1581,31 @@ function Test-ProcessTimeouts {
     }
 }
 
+# 1-based position of one binary in this run's post-filter work queue.
+# Returns "" (not $null) when index or total is not positive, so callers can
+# interpolate the result without emitting "[0/0]" or an extra space.
+function Format-QueuePositionPrefix {
+    param(
+        [int]$Index,
+        [int]$Total
+    )
+    if ($Index -lt 1 -or $Total -lt 1) { return "" }
+    return ('[{0}/{1}] ' -f $Index, $Total)
+}
+
+# Read the position stamped onto a job hashtable. Completion, timeout, and
+# heartbeat run after the launch loop has moved on, so they must not use the
+# loop-local counter.
+function Get-QueuePositionPrefixFromInfo {
+    param($Info)
+    if (-not $Info -or -not ($Info -is [System.Collections.IDictionary])) { return "" }
+    $idx = 0
+    $tot = 0
+    if ($Info.ContainsKey('QueueIndex')) { $idx = [int]$Info['QueueIndex'] }
+    if ($Info.ContainsKey('QueueTotal')) { $tot = [int]$Info['QueueTotal'] }
+    return (Format-QueuePositionPrefix -Index $idx -Total $tot)
+}
+
 function Start-IDAProcesses {
     param(
         [Parameter(Mandatory = $true)]
@@ -1607,6 +1635,7 @@ function Start-IDAProcesses {
     $timedOutFiles = [System.Collections.Generic.List[hashtable]]::new()
 
     $totalFilesAttempted = 0
+    $queueTotal = $files.Count
     $batchStartTime = Get-Date
     $jobSeq = 0
     $consecutiveFailures = 0
@@ -1620,6 +1649,7 @@ function Start-IDAProcesses {
 
             $jobSeq++
             $jobKey = "job_$jobSeq"
+            $queuePrefix = Format-QueuePositionPrefix -Index $jobSeq -Total $queueTotal
             $runId = [guid]::NewGuid().ToString()
             $runId8 = $runId.Substring(0, 8)
 
@@ -1649,7 +1679,7 @@ function Start-IDAProcesses {
             $finalIdbPath = Join-Path $idbCacheDir "$baseNameForPaths.i64"
             $tempIdbPath = Join-Path $idbCacheDir "${baseNameForPaths}_${runId8}.i64"
 
-            Write-Host "Starting processing of $($file.FullName)"
+            Write-Host "${queuePrefix}Starting processing of $($file.FullName)"
             Write-Host "SQLite Database will be stored at: $dbPath"
             if ($noKeepIdbFlag) {
                 Write-Host "IDA Database (.i64): transient (-NoKeepIdb)"
@@ -1746,7 +1776,7 @@ function Start-IDAProcesses {
                 $processArgs.Add('"' + $file.FullName + '"')
 
                 $commandLine = "$IDA_PATH $($processArgs -join ' ')"
-                Write-Host "Running: $commandLine" -ForegroundColor Gray
+                Write-Host "${queuePrefix}Running: $commandLine" -ForegroundColor Gray
 
                 $process = Start-Process -FilePath $IDA_PATH -ArgumentList $processArgs -PassThru -WindowStyle Hidden
                 # Touch .Handle immediately so Windows PowerShell 5.1 preserves .ExitCode reliably
@@ -1758,6 +1788,8 @@ function Start-IDAProcesses {
                 $processInfo[$jobKey] = @{
                     'JobKey'       = $jobKey
                     'RunId'        = $runId
+                    'QueueIndex'   = $jobSeq
+                    'QueueTotal'   = $queueTotal
                     'FileName'     = $file.FullName
                     'BaseName'     = $baseNameForPaths
                     'DbPath'       = $dbPath
@@ -1776,11 +1808,11 @@ function Start-IDAProcesses {
                 $script:ActiveIdaProcesses.Add($process)
                 $totalFilesAttempted++
 
-                Write-Host "Started IDA process for $($file.FullName) (PID: $($process.Id), run_id: $runId8)"
+                Write-Host "${queuePrefix}Started IDA process for $($file.FullName) (PID: $($process.Id), run_id: $runId8)"
                 Write-Host "Log file: $logFile"
             }
             catch {
-                Write-Error "Failed to start IDA process for $($file.FullName): $($_.Exception.Message)"
+                Write-Error "${queuePrefix}Failed to start IDA process for $($file.FullName): $($_.Exception.Message)"
                 Remove-RunTempIdbFiles -TempIdbPath $tempIdbPath
                 $totalFilesAttempted++
                 $consecutiveFailures++
@@ -1812,7 +1844,8 @@ function Start-IDAProcesses {
                     if ($info -and $info.StartTime) {
                         $elapsedMinutes = ($currentTime - $info.StartTime).TotalMinutes
                         $elapsedStr = if ($elapsedMinutes -lt 1) { "{0:N0} seconds" -f ($elapsedMinutes * 60) } else { "{0:N1} minutes" -f $elapsedMinutes }
-                        Write-Host "  PID $($p.Id): $([System.IO.Path]::GetFileName($info.FileName)) - running for $elapsedStr"
+                        $queuePrefix = Get-QueuePositionPrefixFromInfo -Info $info
+                        Write-Host "${queuePrefix}  PID $($p.Id): $([System.IO.Path]::GetFileName($info.FileName)) - running for $elapsedStr"
                     }
                 }
             }
